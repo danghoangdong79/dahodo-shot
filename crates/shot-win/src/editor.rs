@@ -55,7 +55,7 @@ enum PopupKind {
     Arrow,
     Shape,
     Cloud,
-    Blur,
+    Privacy,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1126,13 +1126,14 @@ impl EditorState {
         let pill_h = 44.0 * s;
         let pill_rad = pill_h * 0.5;
         let pill_y = ((self.top_band_h - pill_h) * 0.5).max(8.0 * s);
-        let btn_s = 32.0 * s;
+        let pad_in = 5.0 * s;
+        let btn_s = pill_h - pad_in * 2.0; // 34px -> concentric radius 17 + 5 = 22 (matches pill_rad!)
         let btn_rad = btn_s * 0.5;
-        let btn_y = pill_y + (pill_h - btn_s) * 0.5;
-        let gap = 3.5 * s;
-        let pad_in = 9.0 * s;
+        let btn_y = pill_y + pad_in;
+        let gap = 3.0 * s;
         let sw_d = 14.0 * s;
         let sw_gap = 6.0 * s;
+        let color_pad_r = 10.0 * s;
 
         // Left Brand Mark (distinct precision viewfinder icon + "Shot" — completely separate from Dahodo `d.`)
         let brand_x = 16.0 * s;
@@ -1155,20 +1156,20 @@ impl EditorState {
         // Twin Floating Full-Capsule Smooth Glass Pills centered in top bar
         let n_tools = ToolKind::ALL.len() as f32;
         let n_colors = self.settings.palette.len() as f32;
-        let left_w = pad_in * 2.0
+        let left_w = pad_in
             + n_tools * btn_s
             + (n_tools - 1.0) * gap
             + 14.0 * s
             + n_colors * sw_d
             + (n_colors - 1.0) * sw_gap
-            + 4.0 * s;
+            + color_pad_r;
 
-        let pin_w = 40.0 * s;
+        let pin_w = 42.0 * s;
         let save_w = 46.0 * s;
-        let copy_w = 62.0 * s;
+        let copy_w = 64.0 * s;
         let right_w = pad_in * 2.0
-            + btn_s * 2.0
-            + gap
+            + btn_s * 3.0
+            + gap * 2.0
             + 10.0 * s
             + pin_w
             + save_w
@@ -1178,9 +1179,9 @@ impl EditorState {
 
         let dock_gap = 10.0 * s;
         let total_w = left_w + dock_gap + right_w;
-        let start_x = ((w - total_w) * 0.5).max(100.0 * s);
+        let start_x = ((w - total_w) * 0.5).max(96.0 * s);
 
-        // 1. Left Full-Capsule Glass Pill (8 Tools + 4 Color Dots)
+        // 1. Left Full-Capsule Glass Pill (8 Tools + 7 Customizable Color Dots)
         self.d2d
             .draw_glass_surface(start_x, pill_y, left_w, pill_h, pill_rad, s);
         let mut x = start_x + pad_in;
@@ -1188,6 +1189,7 @@ impl EditorState {
         let tr_bar = self.settings.language.strings();
         for tool in ToolKind::ALL {
             let active = !self.crop_mode && self.tool == tool;
+            let has_menu = matches!(tool, ToolKind::Arrow | ToolKind::Rect | ToolKind::Cloud);
             let idx = self.buttons.len();
             let hovered = self.hover_btn == Some(idx);
             self.buttons.push(HitBtn {
@@ -1222,23 +1224,17 @@ impl EditorState {
             } else {
                 D2dColor::rgba(202, 208, 218, 0.86)
             };
-            self.draw_tool_icon_gpu(tool, x, btn_y, btn_s, fg);
-            // Tiny corner dot on multi-style tools (Arrow / Shape / Cloud / Blur) -> right-click or click again
-            if matches!(
-                tool,
-                ToolKind::Arrow | ToolKind::Rect | ToolKind::Cloud | ToolKind::Blur
-            ) {
+            // Subtle -1px optical lift on tools with a bottom sub-menu micro-dot so the dot sits cleanly inside the circle
+            let icon_y = if has_menu { btn_y - 1.0 * s } else { btn_y };
+            self.draw_tool_icon_gpu(tool, x, icon_y, btn_s, fg);
+            if has_menu {
                 let dot_col = if active {
-                    D2dColor::from_shot(accent, 0.95)
+                    D2dColor::from_shot(accent, 0.96)
                 } else {
-                    D2dColor::rgba(196, 204, 218, 0.52)
+                    D2dColor::rgba(196, 204, 218, 0.48)
                 };
-                self.d2d.fill_circle(
-                    x + btn_s - 5.5 * s,
-                    btn_y + btn_s - 5.5 * s,
-                    1.65 * s,
-                    dot_col,
-                );
+                self.d2d
+                    .fill_circle(x + btn_s * 0.5, btn_y + btn_s - 4.0 * s, 1.35 * s, dot_col);
             }
             x += btn_s + gap;
         }
@@ -1389,6 +1385,53 @@ impl EditorState {
                     D2dColor::from_shot(accent, 1.0)
                 } else {
                     D2dColor::rgba(222, 228, 238, 0.90)
+                },
+            );
+            rx += btn_s + gap;
+        }
+
+        // 1-Click Auto-Redact Shield (left-click runs offline Auto-Redact immediately; right-click opens 2-icon Privacy/OCR capsule)
+        {
+            let idx = self.buttons.len();
+            let hovered = self.hover_btn == Some(idx);
+            let busy = self.busy_task.is_some();
+            self.buttons.push(HitBtn {
+                x: rx,
+                y: btn_y,
+                w: btn_s,
+                h: btn_s,
+                action: BtnAction::AutoRedact,
+                tooltip: tr_u.tip_auto_redact,
+            });
+            if hovered || busy {
+                self.d2d.fill_rounded_rect(
+                    rx,
+                    btn_y,
+                    btn_s,
+                    btn_s,
+                    btn_rad,
+                    D2dColor::rgba(255, 255, 255, 0.11),
+                );
+            }
+            self.d2d.draw_shield_redact_icon(
+                rx,
+                btn_y - 1.0 * s,
+                btn_s,
+                if hovered || busy {
+                    D2dColor::from_shot(accent, 1.0)
+                } else {
+                    D2dColor::rgba(222, 228, 238, 0.90)
+                },
+                s,
+            );
+            self.d2d.fill_circle(
+                rx + btn_s * 0.5,
+                btn_y + btn_s - 4.0 * s,
+                1.35 * s,
+                if hovered || busy {
+                    D2dColor::from_shot(accent, 0.96)
+                } else {
+                    D2dColor::rgba(196, 204, 218, 0.48)
                 },
             );
             rx += btn_s + 4.0 * s;
@@ -1605,7 +1648,7 @@ impl EditorState {
         }
     }
 
-    /// On-demand Smooth floating glass style popover (opens on right-click or second click on Arrow / Shape / Cloud).
+    /// On-demand Smooth icon-only floating glass capsules (concentric `5 + 17 = 22` pill geometry, zero text clutter!).
     fn draw_style_popup_gpu(&mut self, w: f32, h: f32) {
         self.popup_buttons.clear();
         let Some(pop) = self.popup else {
@@ -1616,26 +1659,19 @@ impl EditorState {
         let s = self.scale;
         let accent = self.settings.accent.rgba();
         let tr = self.settings.language.strings();
-        let pad = 10.0 * s;
-        let gap = 6.0 * s;
+        let pad = 5.0 * s;
+        let gap = 3.0 * s;
+        let tw = 36.0 * s;
+        let th = 34.0 * s;
+        let tile_rad = th * 0.5;
+        let ph = th + pad * 2.0; // 44px matching dock capsule height!
+        let rad = ph * 0.5;
 
-        let (pw, ph) = match pop.kind {
-            PopupKind::Arrow => (
-                pad * 2.0 + 78.0 * s * 3.0 + gap * 2.0,
-                pad * 2.0 + 46.0 * s * 2.0 + gap,
-            ),
-            PopupKind::Shape => (
-                pad * 2.0 + 88.0 * s * 2.0 + gap,
-                pad * 2.0 + 48.0 * s * 2.0 + gap,
-            ),
-            PopupKind::Cloud => (
-                pad * 2.0 + 186.0 * s,
-                pad * 2.0 + 28.0 * s + 11.0 * s + 26.0 * s,
-            ),
-            PopupKind::Blur => (
-                pad * 2.0 + 228.0 * s,
-                pad * 2.0 + 32.0 * s * 3.0 + gap * 2.0,
-            ),
+        let pw = match pop.kind {
+            PopupKind::Arrow => pad * 2.0 + tw * 6.0 + gap * 5.0,
+            PopupKind::Shape => pad * 2.0 + tw * 4.0 + gap * 3.0,
+            PopupKind::Cloud => pad * 2.0 + tw * 5.0 + gap * 3.0 + 13.0 * s,
+            PopupKind::Privacy => pad * 2.0 + tw * 2.0 + gap,
         };
 
         let min_x = 12.0 * s;
@@ -1646,15 +1682,14 @@ impl EditorState {
         let py = pop.anchor_y.clamp(min_y, max_y).round();
         self.popup_rect = (px, py, pw, ph);
 
-        // Smooth Smoked Obsidian elevated popover card
-        let rad = 14.0 * s;
+        // Smooth Smoked Obsidian elevated full-capsule pill
         self.d2d.fill_rounded_rect(
             px - 2.0 * s,
             py + 4.0 * s,
             pw + 4.0 * s,
             ph + 4.0 * s,
             rad + 2.0 * s,
-            D2dColor::rgba(0, 0, 0, 0.42),
+            D2dColor::rgba(0, 0, 0, 0.44),
         );
         self.d2d
             .fill_rounded_rect(px, py, pw, ph, rad, D2dColor::rgba(16, 19, 23, 0.95));
@@ -1668,6 +1703,38 @@ impl EditorState {
             1.0 * s.min(1.4),
         );
 
+        let ty = py + pad;
+        let draw_tile_bg = |d2d: &D2dRenderer, tx: f32, active: bool, hovered: bool| {
+            if active {
+                d2d.fill_rounded_rect(
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    tile_rad,
+                    D2dColor::rgba(255, 255, 255, 0.07),
+                );
+                d2d.stroke_rounded_rect(
+                    tx + 0.6,
+                    ty + 0.6,
+                    tw - 1.2,
+                    th - 1.2,
+                    tile_rad,
+                    D2dColor::from_shot(accent, 0.92),
+                    1.2,
+                );
+            } else if hovered {
+                d2d.fill_rounded_rect(
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    tile_rad,
+                    D2dColor::rgba(255, 255, 255, 0.11),
+                );
+            }
+        };
+
         match pop.kind {
             PopupKind::Arrow => {
                 let cur_style = self
@@ -1678,14 +1745,9 @@ impl EditorState {
                         _ => None,
                     })
                     .unwrap_or(self.settings.arrow_style);
-                let tw = 78.0 * s;
-                let th = 46.0 * s;
-                for (i, style) in ArrowStyle::ALL.iter().enumerate() {
-                    let col_i = (i % 3) as f32;
-                    let row_i = (i / 3) as f32;
-                    let tx = px + pad + col_i * (tw + gap);
-                    let ty = py + pad + row_i * (th + gap);
-                    let active = cur_style == *style;
+                let mut tx = px + pad;
+                for style in ArrowStyle::ALL {
+                    let active = cur_style == style;
                     let bidx = self.popup_buttons.len();
                     let hovered = self.hover_popup_btn == Some(bidx);
                     self.popup_buttons.push(HitBtn {
@@ -1693,57 +1755,25 @@ impl EditorState {
                         y: ty,
                         w: tw,
                         h: th,
-                        action: BtnAction::SetArrowStyle(*style),
-                        tooltip: tr.arrow_label(*style),
+                        action: BtnAction::SetArrowStyle(style),
+                        tooltip: tr.arrow_label(style),
                     });
-                    let fill = if active {
-                        D2dColor::rgba(255, 255, 255, 0.06)
-                    } else if hovered {
-                        D2dColor::rgba(255, 255, 255, 0.10)
-                    } else {
-                        D2dColor::rgba(255, 255, 255, 0.035)
-                    };
-                    self.d2d.fill_rounded_rect(tx, ty, tw, th, 9.0 * s, fill);
-                    if active {
-                        self.d2d.stroke_rounded_rect(
-                            tx + 0.5,
-                            ty + 0.5,
-                            tw - 1.0,
-                            th - 1.0,
-                            9.0 * s,
-                            D2dColor::from_shot(accent, 0.92),
-                            1.2,
-                        );
-                    }
+                    draw_tile_bg(&self.d2d, tx, active, hovered);
                     let fg = if active {
                         D2dColor::from_shot(accent, 1.0)
                     } else {
                         D2dColor::rgba(224, 230, 240, 0.92)
                     };
                     self.d2d.draw_arrow_style_glyph(
-                        *style,
-                        tx + 10.0 * s,
-                        ty + 4.0 * s,
-                        tw - 20.0 * s,
-                        22.0 * s,
+                        style,
+                        tx + 2.0 * s,
+                        ty + 2.0 * s,
+                        tw - 4.0 * s,
+                        th - 4.0 * s,
                         fg,
                         s,
                     );
-                    self.d2d.draw_text(
-                        tr.arrow_label(*style),
-                        tx + 2.0 * s,
-                        ty + 25.0 * s,
-                        tw - 4.0 * s,
-                        18.0 * s,
-                        10.5 * s,
-                        if active { 600 } else { 400 },
-                        TextAlign::Center,
-                        if active {
-                            D2dColor::rgba(248, 250, 252, 0.98)
-                        } else {
-                            D2dColor::rgba(176, 184, 198, 0.88)
-                        },
-                    );
+                    tx += tw + gap;
                 }
             }
             PopupKind::Shape => {
@@ -1755,14 +1785,9 @@ impl EditorState {
                         _ => None,
                     })
                     .unwrap_or(self.settings.shape_style);
-                let tw = 88.0 * s;
-                let th = 48.0 * s;
-                for (i, style) in ShapeStyle::ALL.iter().enumerate() {
-                    let col_i = (i % 2) as f32;
-                    let row_i = (i / 2) as f32;
-                    let tx = px + pad + col_i * (tw + gap);
-                    let ty = py + pad + row_i * (th + gap);
-                    let active = cur_style == *style;
+                let mut tx = px + pad;
+                for style in ShapeStyle::ALL {
+                    let active = cur_style == style;
                     let bidx = self.popup_buttons.len();
                     let hovered = self.hover_popup_btn == Some(bidx);
                     self.popup_buttons.push(HitBtn {
@@ -1770,57 +1795,25 @@ impl EditorState {
                         y: ty,
                         w: tw,
                         h: th,
-                        action: BtnAction::SetShapeStyle(*style),
-                        tooltip: tr.shape_label(*style),
+                        action: BtnAction::SetShapeStyle(style),
+                        tooltip: tr.shape_label(style),
                     });
-                    let fill = if active {
-                        D2dColor::rgba(255, 255, 255, 0.06)
-                    } else if hovered {
-                        D2dColor::rgba(255, 255, 255, 0.10)
-                    } else {
-                        D2dColor::rgba(255, 255, 255, 0.035)
-                    };
-                    self.d2d.fill_rounded_rect(tx, ty, tw, th, 9.0 * s, fill);
-                    if active {
-                        self.d2d.stroke_rounded_rect(
-                            tx + 0.5,
-                            ty + 0.5,
-                            tw - 1.0,
-                            th - 1.0,
-                            9.0 * s,
-                            D2dColor::from_shot(accent, 0.92),
-                            1.2,
-                        );
-                    }
+                    draw_tile_bg(&self.d2d, tx, active, hovered);
                     let fg = if active {
                         D2dColor::from_shot(accent, 1.0)
                     } else {
                         D2dColor::rgba(224, 230, 240, 0.92)
                     };
                     self.d2d.draw_shape_style_glyph(
-                        *style,
-                        tx + 22.0 * s,
-                        ty + 4.0 * s,
-                        tw - 44.0 * s,
-                        24.0 * s,
+                        style,
+                        tx + 2.0 * s,
+                        ty + 2.0 * s,
+                        tw - 4.0 * s,
+                        th - 4.0 * s,
                         fg,
                         s,
                     );
-                    self.d2d.draw_text(
-                        tr.shape_label(*style),
-                        tx + 2.0 * s,
-                        ty + 27.0 * s,
-                        tw - 4.0 * s,
-                        18.0 * s,
-                        10.5 * s,
-                        if active { 600 } else { 400 },
-                        TextAlign::Center,
-                        if active {
-                            D2dColor::rgba(248, 250, 252, 0.98)
-                        } else {
-                            D2dColor::rgba(176, 184, 198, 0.88)
-                        },
-                    );
+                    tx += tw + gap;
                 }
             }
             PopupKind::Cloud => {
@@ -1833,217 +1826,135 @@ impl EditorState {
                         _ => None,
                     })
                     .unwrap_or(self.settings.cloud_arc);
-                let inner_w = pw - pad * 2.0;
-                let row1_y = py + pad;
-                let row1_h = 28.0 * s;
-                let mw = (inner_w - gap) * 0.5;
-                for (i, (mode, label)) in [
+                let mut tx = px + pad;
+                // 2 Mode icons: Freehand loop | Scalloped Box
+                for (mode, tip) in [
                     (CloudMode::Freehand, tr.mode_freehand),
                     (CloudMode::Box, tr.mode_box),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let tx = px + pad + i as f32 * (mw + gap);
+                ] {
                     let active = self.settings.cloud_mode == mode;
                     let bidx = self.popup_buttons.len();
                     let hovered = self.hover_popup_btn == Some(bidx);
                     self.popup_buttons.push(HitBtn {
                         x: tx,
-                        y: row1_y,
-                        w: mw,
-                        h: row1_h,
+                        y: ty,
+                        w: tw,
+                        h: th,
                         action: BtnAction::SetCloudMode(mode),
-                        tooltip: tr.row_cloud_mode,
+                        tooltip: tip,
                     });
-                    if active {
-                        self.d2d.fill_rounded_rect(
-                            tx,
-                            row1_y,
-                            mw,
-                            row1_h,
-                            8.0 * s,
-                            D2dColor::rgba(255, 255, 255, 0.06),
-                        );
-                        self.d2d.stroke_rounded_rect(
-                            tx + 0.5,
-                            row1_y + 0.5,
-                            mw - 1.0,
-                            row1_h - 1.0,
-                            8.0 * s,
-                            D2dColor::from_shot(accent, 0.92),
-                            1.2,
-                        );
-                    } else if hovered {
-                        self.d2d.fill_rounded_rect(
-                            tx,
-                            row1_y,
-                            mw,
-                            row1_h,
-                            8.0 * s,
-                            D2dColor::rgba(255, 255, 255, 0.10),
-                        );
+                    draw_tile_bg(&self.d2d, tx, active, hovered);
+                    let fg = if active {
+                        D2dColor::from_shot(accent, 1.0)
                     } else {
-                        self.d2d.fill_rounded_rect(
-                            tx,
-                            row1_y,
-                            mw,
-                            row1_h,
-                            8.0 * s,
-                            D2dColor::rgba(255, 255, 255, 0.035),
-                        );
-                    }
-                    self.d2d.draw_text(
-                        label,
-                        tx,
-                        row1_y,
-                        mw,
-                        row1_h,
-                        11.5 * s,
-                        if active { 600 } else { 400 },
-                        TextAlign::Center,
-                        if active {
-                            D2dColor::from_shot(accent, 1.0)
-                        } else {
-                            D2dColor::rgba(216, 222, 232, 0.90)
-                        },
+                        D2dColor::rgba(224, 230, 240, 0.92)
+                    };
+                    self.d2d.draw_cloud_mode_glyph(
+                        mode,
+                        tx + 2.0 * s,
+                        ty + 2.0 * s,
+                        tw - 4.0 * s,
+                        th - 4.0 * s,
+                        fg,
+                        s,
                     );
+                    tx += tw + gap;
                 }
 
-                // Hairline horizontal separator
-                let sep_y = row1_y + row1_h + 5.0 * s;
+                // Hairline vertical divider
+                tx += 3.0 * s;
                 self.d2d.fill_rounded_rect(
-                    px + pad,
-                    sep_y,
-                    inner_w,
+                    tx,
+                    ty + 8.0 * s,
                     1.0,
+                    th - 16.0 * s,
                     0.5,
-                    D2dColor::rgba(255, 255, 255, 0.10),
+                    D2dColor::rgba(255, 255, 255, 0.14),
                 );
+                tx += 7.0 * s;
 
-                // Row 2: Compact | Medium | Bold
-                let row2_y = sep_y + 6.0 * s;
-                let row2_h = 26.0 * s;
-                let aw = (inner_w - gap * 2.0) / 3.0;
-                for (i, (arc, lbl)) in [
+                // 3 Puff-size wave icons: Compact (4 bumps) | Medium (3 bumps) | Bold (2 bumps)
+                for (arc, tip) in [
                     (CloudArcSize::Small, tr.puff_small),
                     (CloudArcSize::Medium, tr.puff_medium),
                     (CloudArcSize::Large, tr.puff_large),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let tx = px + pad + i as f32 * (aw + gap);
+                ] {
                     let active = cur_arc == arc;
                     let bidx = self.popup_buttons.len();
                     let hovered = self.hover_popup_btn == Some(bidx);
                     self.popup_buttons.push(HitBtn {
                         x: tx,
-                        y: row2_y,
-                        w: aw,
-                        h: row2_h,
+                        y: ty,
+                        w: tw,
+                        h: th,
                         action: BtnAction::SetCloudArc(arc),
-                        tooltip: tr.row_cloud_puff,
+                        tooltip: tip,
                     });
-                    let fill = if active {
-                        D2dColor::rgba(255, 255, 255, 0.16)
-                    } else if hovered {
-                        D2dColor::rgba(255, 255, 255, 0.10)
+                    draw_tile_bg(&self.d2d, tx, active, hovered);
+                    let fg = if active {
+                        D2dColor::from_shot(accent, 1.0)
                     } else {
-                        D2dColor::rgba(255, 255, 255, 0.035)
+                        D2dColor::rgba(224, 230, 240, 0.92)
                     };
-                    self.d2d
-                        .fill_rounded_rect(tx, row2_y, aw, row2_h, 7.0 * s, fill);
-                    self.d2d.draw_text(
-                        lbl,
-                        tx,
-                        row2_y,
-                        aw,
-                        row2_h,
-                        11.0 * s,
-                        if active { 600 } else { 400 },
-                        TextAlign::Center,
-                        if active {
-                            D2dColor::rgba(248, 250, 255, 1.0)
-                        } else {
-                            D2dColor::rgba(196, 204, 218, 0.86)
-                        },
+                    self.d2d.draw_cloud_puff_glyph(
+                        arc,
+                        tx + 2.0 * s,
+                        ty + 2.0 * s,
+                        tw - 4.0 * s,
+                        th - 4.0 * s,
+                        fg,
+                        s,
                     );
+                    tx += tw + gap;
                 }
             }
-            PopupKind::Blur => {
-                let inner_w = pw - pad * 2.0;
-                let row_h = 32.0 * s;
-                let rows: [(&str, &str, BtnAction, bool); 3] = [
-                    (
-                        tr.blur_manual,
-                        "X",
-                        BtnAction::Tool(ToolKind::Blur),
-                        self.tool == ToolKind::Blur,
-                    ),
-                    (tr.blur_auto_redact, "Shift+X", BtnAction::AutoRedact, false),
-                    (tr.blur_ocr_copy, "O", BtnAction::RunOcr, false),
-                ];
-                for (i, (label, key_hint, act, active)) in rows.into_iter().enumerate() {
-                    let ry = py + pad + i as f32 * (row_h + gap);
-                    let rx = px + pad;
+            PopupKind::Privacy => {
+                let mut tx = px + pad;
+                // Icon 1: 1-Click Auto-Redact Shield
+                {
                     let bidx = self.popup_buttons.len();
                     let hovered = self.hover_popup_btn == Some(bidx);
                     self.popup_buttons.push(HitBtn {
-                        x: rx,
-                        y: ry,
-                        w: inner_w,
-                        h: row_h,
-                        action: act,
-                        tooltip: label,
+                        x: tx,
+                        y: ty,
+                        w: tw,
+                        h: th,
+                        action: BtnAction::AutoRedact,
+                        tooltip: tr.blur_auto_redact,
                     });
-                    let fill = if active {
-                        D2dColor::rgba(255, 255, 255, 0.06)
-                    } else if hovered {
-                        D2dColor::rgba(255, 255, 255, 0.11)
-                    } else {
-                        D2dColor::rgba(255, 255, 255, 0.035)
-                    };
-                    self.d2d
-                        .fill_rounded_rect(rx, ry, inner_w, row_h, 8.0 * s, fill);
-                    if active {
-                        self.d2d.stroke_rounded_rect(
-                            rx + 0.5,
-                            ry + 0.5,
-                            inner_w - 1.0,
-                            row_h - 1.0,
-                            8.0 * s,
-                            D2dColor::from_shot(accent, 0.90),
-                            1.15,
-                        );
-                    }
-                    self.d2d.draw_text(
-                        label,
-                        rx + 10.0 * s,
-                        ry,
-                        inner_w - 64.0 * s,
-                        row_h,
-                        11.8 * s,
-                        if active || i == 1 { 600 } else { 400 },
-                        TextAlign::Left,
-                        if i == 1 {
+                    draw_tile_bg(&self.d2d, tx, true, hovered);
+                    self.d2d.draw_shield_redact_icon(
+                        tx + 1.0 * s,
+                        ty,
+                        th,
+                        D2dColor::from_shot(accent, 1.0),
+                        s,
+                    );
+                    tx += tw + gap;
+                }
+                // Icon 2: Offline Copy Text OCR
+                {
+                    let bidx = self.popup_buttons.len();
+                    let hovered = self.hover_popup_btn == Some(bidx);
+                    self.popup_buttons.push(HitBtn {
+                        x: tx,
+                        y: ty,
+                        w: tw,
+                        h: th,
+                        action: BtnAction::RunOcr,
+                        tooltip: tr.blur_ocr_copy,
+                    });
+                    draw_tile_bg(&self.d2d, tx, false, hovered);
+                    self.d2d.draw_ocr_text_icon(
+                        tx + 1.0 * s,
+                        ty,
+                        th,
+                        if hovered {
                             D2dColor::from_shot(accent, 1.0)
-                        } else if active {
-                            D2dColor::rgba(248, 250, 255, 1.0)
                         } else {
                             D2dColor::rgba(224, 230, 240, 0.92)
                         },
-                    );
-                    self.d2d.draw_text(
-                        key_hint,
-                        rx + inner_w - 58.0 * s,
-                        ry,
-                        48.0 * s,
-                        row_h,
-                        10.2 * s,
-                        500,
-                        TextAlign::Right,
-                        D2dColor::rgba(164, 174, 190, 0.72),
+                        s,
                     );
                 }
             }
@@ -3011,7 +2922,6 @@ unsafe extern "system" fn editor_wndproc(
                                 ToolKind::Arrow => Some(PopupKind::Arrow),
                                 ToolKind::Rect => Some(PopupKind::Shape),
                                 ToolKind::Cloud => Some(PopupKind::Cloud),
-                                ToolKind::Blur => Some(PopupKind::Blur),
                                 _ => None,
                             };
                             if !st.crop_mode
@@ -3206,17 +3116,21 @@ unsafe extern "system" fn editor_wndproc(
                                 st.set_status(hwnd, picked.to_hex());
                             }
                         }
+                        BtnAction::AutoRedact => {
+                            st.popup = Some(PopupState {
+                                kind: PopupKind::Privacy,
+                                anchor_x: btn.x + btn.w * 0.5,
+                                anchor_y: btn.y + btn.h + 8.0 * st.scale,
+                            });
+                            st.request_repaint(hwnd);
+                        }
                         BtnAction::Tool(
-                            t @ (ToolKind::Arrow
-                            | ToolKind::Rect
-                            | ToolKind::Cloud
-                            | ToolKind::Blur),
+                            t @ (ToolKind::Arrow | ToolKind::Rect | ToolKind::Cloud),
                         ) => {
                             let kind = match t {
                                 ToolKind::Arrow => PopupKind::Arrow,
                                 ToolKind::Rect => PopupKind::Shape,
-                                ToolKind::Cloud => PopupKind::Cloud,
-                                _ => PopupKind::Blur,
+                                _ => PopupKind::Cloud,
                             };
                             st.tool = t;
                             st.crop_mode = false;

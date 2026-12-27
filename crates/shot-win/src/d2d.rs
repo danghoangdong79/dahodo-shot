@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use shot_core::{
-    ArrowStyle, ImageBuf, PointF, Rgba, ShapeStyle, build_cloud_scallops,
+    ArrowStyle, CloudArcSize, CloudMode, ImageBuf, PointF, Rgba, ShapeStyle, build_cloud_scallops,
     build_freehand_cloud_scallops, default_arrow_ctrl, elbow_polyline,
 };
 use windows::Win32::Foundation::HWND;
@@ -1292,6 +1292,290 @@ impl D2dRenderer {
         }
     }
 
+    /// Crisp vector Shield icon for 1-Click Auto-Redact (`Shift+X`).
+    pub fn draw_shield_redact_icon(&self, x: f32, y: f32, sz: f32, col: D2dColor, scale: f32) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let cx = x + sz * 0.5;
+        let top = y + sz * 0.21;
+        let bot = y + sz * 0.80;
+        let hw = sz * 0.27;
+        let mid_y = y + sz * 0.49;
+        let sw = (1.55 * scale).max(1.35);
+        unsafe {
+            if let Ok(geo) = self.factory.CreatePathGeometry()
+                && let Ok(sink) = geo.Open()
+            {
+                sink.BeginFigure(D2D_POINT_2F { x: cx, y: top }, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx + hw,
+                    y: top + sz * 0.08,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx + hw,
+                    y: mid_y,
+                });
+                sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F {
+                        x: cx + hw * 0.92,
+                        y: bot - sz * 0.08,
+                    },
+                    point2: D2D_POINT_2F { x: cx, y: bot },
+                });
+                sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F {
+                        x: cx - hw * 0.92,
+                        y: bot - sz * 0.08,
+                    },
+                    point2: D2D_POINT_2F {
+                        x: cx - hw,
+                        y: mid_y,
+                    },
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx - hw,
+                    y: top + sz * 0.08,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+                rt.DrawGeometry(&geo, b, sw, Some(&self.round_stroke));
+            }
+        }
+        // Subtle 2-bar redaction stripe inside shield
+        let bw = sz * 0.22;
+        let bh = (1.6 * scale).max(1.3);
+        self.fill_rounded_rect(cx - bw * 0.5, mid_y - 2.6 * scale, bw, bh, bh * 0.5, col);
+        self.fill_rounded_rect(
+            cx - bw * 0.34,
+            mid_y + 1.4 * scale,
+            bw * 0.68,
+            bh,
+            bh * 0.5,
+            D2dColor {
+                r: col.r,
+                g: col.g,
+                b: col.b,
+                a: col.a * 0.65,
+            },
+        );
+    }
+
+    /// Crisp vector Text-Scan OCR icon (`[≡]`) for the Privacy popover.
+    pub fn draw_ocr_text_icon(&self, x: f32, y: f32, sz: f32, col: D2dColor, scale: f32) {
+        let m = sz * 0.23;
+        let arm = sz * 0.16;
+        let sw = (1.5 * scale).max(1.3);
+        // 4 subtle viewfinder corners
+        self.draw_line(
+            PointF::new(x + m, y + m + arm),
+            PointF::new(x + m, y + m),
+            col,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + m, y + m),
+            PointF::new(x + m + arm, y + m),
+            col,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + sz - m - arm, y + m),
+            PointF::new(x + sz - m, y + m),
+            col,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + sz - m, y + m),
+            PointF::new(x + sz - m, y + m + arm),
+            col,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + m, y + sz - m - arm),
+            PointF::new(x + m, y + sz - m),
+            col,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + m, y + sz - m),
+            PointF::new(x + m + arm, y + sz - m),
+            col,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + sz - m - arm, y + sz - m),
+            PointF::new(x + sz - m, y + sz - m),
+            col,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + sz - m, y + sz - m - arm),
+            PointF::new(x + sz - m, y + sz - m),
+            col,
+            sw,
+        );
+        // 2 crisp text scan lines inside
+        let lx = x + sz * 0.34;
+        let lw = sz * 0.32;
+        let cy = y + sz * 0.5;
+        self.draw_line(
+            PointF::new(lx, cy - 2.4 * scale),
+            PointF::new(lx + lw, cy - 2.4 * scale),
+            col,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(lx, cy + 2.4 * scale),
+            PointF::new(lx + lw * 0.72, cy + 2.4 * scale),
+            col,
+            sw,
+        );
+    }
+
+    /// Crisp vector icon for Cloud mode (`Freehand` organic loop vs `Box` scalloped rectangle).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cloud_mode_glyph(
+        &self,
+        mode: CloudMode,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        col: D2dColor,
+        scale: f32,
+    ) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let sw = (1.5 * scale).max(1.3);
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        match mode {
+            CloudMode::Freehand => {
+                // Organic curved freehand loop with scallops
+                let rx = w * 0.28;
+                let ry = h * 0.25;
+                let pts = [
+                    PointF::new(cx - rx, cy + ry * 0.2),
+                    PointF::new(cx - rx * 0.5, cy - ry * 0.9),
+                    PointF::new(cx + rx * 0.7, cy - ry * 0.7),
+                    PointF::new(cx + rx, cy + ry * 0.35),
+                    PointF::new(cx + rx * 0.1, cy + ry),
+                ];
+                let (start, segs) = build_freehand_cloud_scallops(&pts, 7.5 * scale, true);
+                if !segs.is_empty() {
+                    unsafe {
+                        if let Ok(geo) = self.factory.CreatePathGeometry()
+                            && let Ok(sink) = geo.Open()
+                        {
+                            sink.BeginFigure(
+                                D2D_POINT_2F {
+                                    x: start.x,
+                                    y: start.y,
+                                },
+                                D2D1_FIGURE_BEGIN_HOLLOW,
+                            );
+                            for (c1, c2, end) in segs {
+                                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                    point1: D2D_POINT_2F { x: c1.x, y: c1.y },
+                                    point2: D2D_POINT_2F { x: c2.x, y: c2.y },
+                                    point3: D2D_POINT_2F { x: end.x, y: end.y },
+                                });
+                            }
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            let _ = sink.Close();
+                            rt.DrawGeometry(&geo, b, sw, Some(&self.round_stroke));
+                        }
+                    }
+                }
+            }
+            CloudMode::Box => {
+                // Crisp rectangular scalloped cloud box
+                let bw = w * 0.56;
+                let bh = h * 0.50;
+                let (start, segs) =
+                    build_cloud_scallops(cx - bw * 0.5, cy - bh * 0.5, bw, bh, 7.2 * scale);
+                if !segs.is_empty() {
+                    unsafe {
+                        if let Ok(geo) = self.factory.CreatePathGeometry()
+                            && let Ok(sink) = geo.Open()
+                        {
+                            sink.BeginFigure(
+                                D2D_POINT_2F {
+                                    x: start.x,
+                                    y: start.y,
+                                },
+                                D2D1_FIGURE_BEGIN_HOLLOW,
+                            );
+                            for (c1, c2, end) in segs {
+                                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                    point1: D2D_POINT_2F { x: c1.x, y: c1.y },
+                                    point2: D2D_POINT_2F { x: c2.x, y: c2.y },
+                                    point3: D2D_POINT_2F { x: end.x, y: end.y },
+                                });
+                            }
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            let _ = sink.Close();
+                            rt.DrawGeometry(&geo, b, sw, Some(&self.round_stroke));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Crisp vector icon for Cloud puff size (`Small`: 4 tight waves, `Medium`: 3 waves, `Large`: 2 bold waves).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cloud_puff_glyph(
+        &self,
+        arc: CloudArcSize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        col: D2dColor,
+        scale: f32,
+    ) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let n = match arc {
+            CloudArcSize::Small => 4,
+            CloudArcSize::Medium => 3,
+            CloudArcSize::Large => 2,
+        };
+        let pad_x = w * 0.20;
+        let x0 = x + pad_x;
+        let span = (w - pad_x * 2.0).max(8.0);
+        let seg = span / n as f32;
+        let base_y = y + h * 0.64;
+        let amp = (seg * 0.85).min(h * 0.44);
+        let sw = (1.55 * scale).max(1.35);
+        unsafe {
+            if let Ok(geo) = self.factory.CreatePathGeometry()
+                && let Ok(sink) = geo.Open()
+            {
+                sink.BeginFigure(D2D_POINT_2F { x: x0, y: base_y }, D2D1_FIGURE_BEGIN_HOLLOW);
+                for i in 0..n {
+                    let sx = x0 + i as f32 * seg;
+                    let ex = sx + seg;
+                    let mx = (sx + ex) * 0.5;
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: D2D_POINT_2F {
+                            x: mx,
+                            y: base_y - amp,
+                        },
+                        point2: D2D_POINT_2F { x: ex, y: base_y },
+                    });
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+                rt.DrawGeometry(&geo, b, sw, Some(&self.round_stroke));
+            }
+        }
+    }
+
     /// Crisp vector toolbar glyph for the Revision Cloud (`Khoanh mây [C]`) tool.
     pub fn draw_cloud_icon(&self, x: f32, y: f32, sz: f32, col: D2dColor, scale: f32) {
         let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
@@ -1714,6 +1998,59 @@ mod tests {
                 d2d.draw_mini_viewfinder_logo(14.0, 14.0, 22.0, Rgba::LIME);
                 d2d.draw_cloud_icon(50.0, 14.0, 28.0, D2dColor::rgba(255, 255, 255, 1.0), 1.0);
                 d2d.draw_mosaic_icon(82.0, 14.0, 28.0, D2dColor::rgba(255, 255, 255, 1.0), 1.0);
+                d2d.draw_shield_redact_icon(
+                    114.0,
+                    14.0,
+                    28.0,
+                    D2dColor::rgba(255, 255, 255, 1.0),
+                    1.0,
+                );
+                d2d.draw_ocr_text_icon(146.0, 14.0, 28.0, D2dColor::rgba(255, 255, 255, 1.0), 1.0);
+                d2d.draw_cloud_mode_glyph(
+                    CloudMode::Freehand,
+                    180.0,
+                    14.0,
+                    32.0,
+                    24.0,
+                    D2dColor::rgba(255, 255, 255, 1.0),
+                    1.0,
+                );
+                d2d.draw_cloud_mode_glyph(
+                    CloudMode::Box,
+                    216.0,
+                    14.0,
+                    32.0,
+                    24.0,
+                    D2dColor::rgba(255, 255, 255, 1.0),
+                    1.0,
+                );
+                d2d.draw_cloud_puff_glyph(
+                    CloudArcSize::Small,
+                    252.0,
+                    14.0,
+                    30.0,
+                    24.0,
+                    D2dColor::rgba(255, 255, 255, 1.0),
+                    1.0,
+                );
+                d2d.draw_cloud_puff_glyph(
+                    CloudArcSize::Medium,
+                    286.0,
+                    14.0,
+                    30.0,
+                    24.0,
+                    D2dColor::rgba(255, 255, 255, 1.0),
+                    1.0,
+                );
+                d2d.draw_cloud_puff_glyph(
+                    CloudArcSize::Large,
+                    320.0,
+                    14.0,
+                    30.0,
+                    24.0,
+                    D2dColor::rgba(255, 255, 255, 1.0),
+                    1.0,
+                );
                 d2d.draw_live_cloud(60.0, 80.0, 180.0, 90.0, 32.0, Rgba::CORAL, 3.5, true);
                 d2d.push_clip(0.0, 0.0, w as f32, h as f32);
                 d2d.draw_live_freehand_cloud(

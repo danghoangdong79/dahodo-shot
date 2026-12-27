@@ -46,7 +46,7 @@ Most Windows screenshot tools are either heavy `.NET`/Electron apps, cluttered w
   - Real-time **`4×` hardware pixel loupe** with crosshair and live `#RRGGBB` readout — press **`C`** to copy the `#HEX` color straight to clipboard.
 - **Clutter-Free Direct Manipulation Editor:**
   - Every placed annotation can be **grabbed, moved, resized, recolored, or deleted** directly without switching modes.
-  - **Right-click** (or click twice) on `Arrow`, `Shape`, `Cloud`, or `Mosaic Blur` — or right-click directly on any drawn item on the canvas — to pop up a floating Smooth glass style/action menu (including **1-click Auto-Redact** & **Copy Text OCR**).
+  - **Right-click** (or click twice) on `Arrow`, `Shape`, or `Cloud` — or right-click directly on any drawn item on the canvas — to open a sleek icon-only floating glass capsule (plus a dedicated **1-click Auto-Redact Shield** button on the dock; right-click it for **Offline OCR**).
   - **6 Arrow styles:** `Arrow`, `Curved` (drag midpoint dot freely, double-click to straighten), `Line`, `Double`, `Dashed`, and 3-segment stepped `Elbow`.
   - **4 Shape styles:** `Rect`, `Oval` (`Shift` for perfect circle), `Dashed`, and translucent `Filled`.
   - **CAD Revision Cloud (`C`):** Freehand loop (`REVCLOUD`) or Box mode with outward-facing scallops and 3 puff sizes.
