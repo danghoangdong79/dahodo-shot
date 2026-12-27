@@ -1,0 +1,1286 @@
+//! Pure data model for Dahodo Shot v0.5: direct-manipulation handles, bendable curved arrows,
+//! frosted-glass multi-line text notes, and studio framing.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const CORAL: Self = Self::new(255, 91, 61, 255); // #FF5B3D
+    pub const AMBER: Self = Self::new(245, 158, 11, 255); // #F59E0B
+    pub const MINT: Self = Self::new(74, 222, 128, 255); // #4ADE80
+    pub const LIME: Self = Self::new(212, 245, 74, 255); // #D4F54A
+    pub const CYAN: Self = Self::new(56, 189, 248, 255); // #38BDF8
+    pub const VIOLET: Self = Self::new(192, 132, 252, 255); // #C084FC
+    pub const IVORY: Self = Self::new(244, 245, 246, 255); // #F4F5F6
+    pub const INK: Self = Self::new(24, 26, 32, 255); // #181A20 (crisp on white docs/PDFs)
+
+    pub const PALETTE: [Self; 7] = [
+        Self::CORAL,
+        Self::AMBER,
+        Self::MINT,
+        Self::CYAN,
+        Self::VIOLET,
+        Self::IVORY,
+        Self::INK,
+    ];
+
+    pub fn to_hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+
+    pub fn from_hex(s: &str) -> Option<Self> {
+        let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+        if hex.len() != 6 {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some(Self::new(r, g, b, 255))
+    }
+
+    pub fn is_bright(self) -> bool {
+        let luma = 0.299 * self.r as f32 + 0.587 * self.g as f32 + 0.114 * self.b as f32;
+        luma > 165.0
+    }
+
+    pub fn is_very_dark(self) -> bool {
+        let luma = 0.299 * self.r as f32 + 0.587 * self.g as f32 + 0.114 * self.b as f32;
+        luma < 52.0
+    }
+}
+
+/// Selectable UI accent color for Dahodo Shot (tints sidebar ring, toggles, Copy CTA & viewfinder dot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccentColor {
+    Mint,
+    Lime,
+    Sky,
+    Amber,
+    Coral,
+    Ivory,
+}
+
+impl AccentColor {
+    pub const ALL: [Self; 6] = [
+        Self::Mint,
+        Self::Lime,
+        Self::Sky,
+        Self::Amber,
+        Self::Coral,
+        Self::Ivory,
+    ];
+
+    pub fn rgba(self) -> Rgba {
+        match self {
+            Self::Mint => Rgba::new(74, 222, 128, 255), // #4ADE80 (Smooth emerald-mint)
+            Self::Lime => Rgba::LIME,                   // #D4F54A
+            Self::Sky => Rgba::CYAN,                    // #38BDF8
+            Self::Amber => Rgba::new(251, 191, 36, 255), // #FBBF24
+            Self::Coral => Rgba::CORAL,                 // #FF5B3D
+            Self::Ivory => Rgba::IVORY,                 // #F4F5F6
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Mint => "mint",
+            Self::Lime => "lime",
+            Self::Sky => "sky",
+            Self::Amber => "amber",
+            Self::Coral => "coral",
+            Self::Ivory => "ivory",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lime" => Self::Lime,
+            "sky" => Self::Sky,
+            "amber" => Self::Amber,
+            "coral" => Self::Coral,
+            "ivory" | "white" => Self::Ivory,
+            _ => Self::Mint,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointF {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl PointF {
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    pub fn dist(self, other: Self) -> f32 {
+        ((self.x - other.x).powi(2) + (self.y - other.y).powi(2)).sqrt()
+    }
+
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            x: self.x + (other.x - self.x) * t,
+            y: self.y + (other.y - self.y) * t,
+        }
+    }
+}
+
+/// Evaluate a quadratic Bezier curve at parameter t in [0, 1].
+pub fn quad_bezier(p0: PointF, ctrl: PointF, p1: PointF, t: f32) -> PointF {
+    let u = 1.0 - t;
+    PointF::new(
+        u * u * p0.x + 2.0 * u * t * ctrl.x + t * t * p1.x,
+        u * u * p0.y + 2.0 * u * t * ctrl.y + t * t * p1.y,
+    )
+}
+
+/// Compute the default organic curve control point for a Curved arrow (clear, unmistakable arc).
+pub fn default_arrow_ctrl(start: PointF, end: PointF) -> PointF {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let ux = dx / len;
+    let uy = dy / len;
+    let bend = (len * 0.24).clamp(18.0, 96.0);
+    let sign = if dx >= 0.0 { -1.0 } else { 1.0 };
+    PointF::new(
+        (start.x + end.x) * 0.5 - uy * bend * sign,
+        (start.y + end.y) * 0.5 + ux * bend * sign,
+    )
+}
+
+/// Compute the 4 vertices `[start, p1, p2, end]` of a clean 3-segment stepped Z-elbow connector
+/// (`──┐ │ └──→` when horizontal-dominant, or vertical-first when vertical-dominant).
+pub fn elbow_polyline(start: PointF, end: PointF, ctrl: Option<PointF>) -> [PointF; 4] {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    if dx.abs() >= dy.abs() {
+        let mid_x = ctrl.map(|c| c.x).unwrap_or((start.x + end.x) * 0.5);
+        [
+            start,
+            PointF::new(mid_x, start.y),
+            PointF::new(mid_x, end.y),
+            end,
+        ]
+    } else {
+        let mid_y = ctrl.map(|c| c.y).unwrap_or((start.y + end.y) * 0.5);
+        [
+            start,
+            PointF::new(start.x, mid_y),
+            PointF::new(end.x, mid_y),
+            end,
+        ]
+    }
+}
+
+/// Visual midpoint of an elbow connector (sits directly on the middle segment so dragging slides the bend).
+pub fn elbow_mid_handle(start: PointF, end: PointF, ctrl: Option<PointF>) -> PointF {
+    let [_, p1, p2, _] = elbow_polyline(start, end, ctrl);
+    p1.lerp(p2, 0.5)
+}
+
+/// Given start, end, and the desired visual midpoint on the curve (at t=0.5), solve for quadratic control point.
+pub fn ctrl_from_curve_mid(start: PointF, end: PointF, mid: PointF) -> PointF {
+    PointF::new(
+        2.0 * mid.x - 0.5 * (start.x + end.x),
+        2.0 * mid.y - 0.5 * (start.y + end.y),
+    )
+}
+
+/// Snap an endpoint to the nearest 45-degree increment (0°, 45°, 90°, ...) when holding Shift.
+pub fn snap_angle_45(start: PointF, cur: PointF) -> PointF {
+    let dx = cur.x - start.x;
+    let dy = cur.y - start.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1.0 {
+        return cur;
+    }
+    let angle = dy.atan2(dx);
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (angle / step).round() * step;
+    PointF::new(start.x + snapped.cos() * len, start.y + snapped.sin() * len)
+}
+
+/// Snap a rectangle endpoint to a perfect 1:1 square when holding Shift.
+pub fn snap_square(start: PointF, cur: PointF) -> PointF {
+    let dx = cur.x - start.x;
+    let dy = cur.y - start.y;
+    let side = dx.abs().max(dy.abs());
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    PointF::new(start.x + sx * side, start.y + sy * side)
+}
+
+/// Chaikin corner-cutting curve smoother — turns shaky mouse freehand drags into silky curves.
+pub fn smooth_polyline(points: &[PointF], iterations: usize) -> Vec<PointF> {
+    if points.len() <= 2 {
+        return points.to_vec();
+    }
+    let mut pts = points.to_vec();
+    for _ in 0..iterations {
+        if pts.len() <= 2 {
+            break;
+        }
+        let mut next = Vec::with_capacity(pts.len() * 2);
+        next.push(pts[0]);
+        for w in pts.windows(2) {
+            let p0 = w[0];
+            let p1 = w[1];
+            next.push(PointF::new(
+                0.75 * p0.x + 0.25 * p1.x,
+                0.75 * p0.y + 0.25 * p1.y,
+            ));
+            next.push(PointF::new(
+                0.25 * p0.x + 0.75 * p1.x,
+                0.25 * p0.y + 0.75 * p1.y,
+            ));
+        }
+        next.push(*pts.last().unwrap());
+        pts = next;
+    }
+    pts
+}
+
+fn dist_to_segment(p: PointF, a: PointF, b: PointF) -> f32 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let l2 = dx * dx + dy * dy;
+    if l2 < 1e-4 {
+        return p.dist(a);
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / l2).clamp(0.0, 1.0);
+    p.dist(PointF::new(a.x + t * dx, a.y + t * dy))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrokeSize {
+    Thin,
+    Medium,
+    Bold,
+}
+
+impl StrokeSize {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Thin => "S",
+            Self::Medium => "M",
+            Self::Bold => "L",
+        }
+    }
+
+    pub fn multiplier(self) -> f32 {
+        match self {
+            Self::Thin => 0.72,
+            Self::Medium => 1.0,
+            Self::Bold => 1.40,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrowStyle {
+    Sleek,
+    Curved,
+    Line,
+    Double,
+    Dashed,
+    Elbow,
+}
+
+impl ArrowStyle {
+    pub const ALL: [Self; 6] = [
+        Self::Sleek,
+        Self::Curved,
+        Self::Line,
+        Self::Double,
+        Self::Dashed,
+        Self::Elbow,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Sleek => Self::Curved,
+            Self::Curved => Self::Line,
+            Self::Line => Self::Double,
+            Self::Double => Self::Dashed,
+            Self::Dashed => Self::Elbow,
+            Self::Elbow => Self::Sleek,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sleek => "Arrow",
+            Self::Curved => "Curved",
+            Self::Line => "Line",
+            Self::Double => "Double",
+            Self::Dashed => "Dashed",
+            Self::Elbow => "Elbow",
+        }
+    }
+}
+
+/// 4 distinct shape styles for the Shape `[R]` tool (selectable via right-click popover or Settings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeStyle {
+    Rect,
+    Ellipse,
+    DashedRect,
+    FilledBox,
+}
+
+impl ShapeStyle {
+    pub const ALL: [Self; 4] = [Self::Rect, Self::Ellipse, Self::DashedRect, Self::FilledBox];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rect => "Rectangle",
+            Self::Ellipse => "Ellipse",
+            Self::DashedRect => "Dashed",
+            Self::FilledBox => "Filled",
+        }
+    }
+}
+
+/// Drawing mode for Revision Cloud (`Khoanh mây`): Freehand loop (AutoCAD `REVCLOUD`) or rectangular Box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudMode {
+    Freehand,
+    Box,
+}
+
+impl CloudMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Freehand => "Freehand",
+            Self::Box => "Box",
+        }
+    }
+}
+
+/// Arc puff size for Revision Cloud (`Khoanh mây`) annotations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudArcSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl CloudArcSize {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Compact",
+            Self::Medium => "Medium",
+            Self::Large => "Bold",
+        }
+    }
+
+    pub fn arc_px(self) -> f32 {
+        match self {
+            Self::Small => 22.0,
+            Self::Medium => 34.0,
+            Self::Large => 48.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextNoteStyle {
+    /// Translucent frosted glass blurring the real screenshot pixels behind the card
+    Glass,
+    /// Pure borderless crisp typography with soft drop shadow (100% see-through)
+    Plain,
+    /// High-contrast opaque obsidian card with accent stripe
+    Solid,
+}
+
+impl TextNoteStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Glass => "Glass",
+            Self::Plain => "Plain",
+            Self::Solid => "Solid",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RectI {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl RectI {
+    pub fn from_points(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        let left = x0.min(x1);
+        let top = y0.min(y1);
+        Self {
+            x: left,
+            y: top,
+            w: (x0 - x1).abs(),
+            h: (y0 - y1).abs(),
+        }
+    }
+
+    pub fn inflate(self, pad: i32) -> Self {
+        Self {
+            x: self.x - pad,
+            y: self.y - pad,
+            w: self.w + pad * 2,
+            h: self.h + pad * 2,
+        }
+    }
+
+    pub fn clamp(self, max_w: u32, max_h: u32) -> Self {
+        let mw = max_w as i32;
+        let mh = max_h as i32;
+        let x0 = self.x.clamp(0, mw);
+        let y0 = self.y.clamp(0, mh);
+        let x1 = (self.x + self.w).clamp(0, mw);
+        let y1 = (self.y + self.h).clamp(0, mh);
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0),
+            h: (y1 - y0).max(0),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageBuf {
+    pub width: u32,
+    pub height: u32,
+    /// Straight RGBA8 pixels, length == width * height * 4
+    pub data: Vec<u8>,
+}
+
+impl ImageBuf {
+    pub fn new_solid(width: u32, height: u32, color: Rgba) -> Self {
+        let mut data = vec![0u8; (width as usize) * (height as usize) * 4];
+        for px in data.as_chunks_mut::<4>().0 {
+            px[0] = color.r;
+            px[1] = color.g;
+            px[2] = color.b;
+            px[3] = color.a;
+        }
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+
+    pub fn from_rgba(width: u32, height: u32, data: Vec<u8>) -> Self {
+        assert_eq!(data.len(), (width as usize) * (height as usize) * 4);
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+
+    pub fn crop(&self, rect: RectI) -> Self {
+        let r = rect.clamp(self.width, self.height);
+        if r.is_empty() {
+            return Self::new_solid(1, 1, Rgba::new(0, 0, 0, 255));
+        }
+        let rw = r.w as usize;
+        let rh = r.h as usize;
+        let sw = self.width as usize;
+        let mut out = vec![0u8; rw * rh * 4];
+        for row in 0..rh {
+            let src_off = ((r.y as usize + row) * sw + r.x as usize) * 4;
+            let dst_off = row * rw * 4;
+            out[dst_off..dst_off + rw * 4].copy_from_slice(&self.data[src_off..src_off + rw * 4]);
+        }
+        Self {
+            width: r.w as u32,
+            height: r.h as u32,
+            data: out,
+        }
+    }
+}
+
+/// Core 8 focused annotation tools (direct manipulation works in EVERY tool!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    Arrow,
+    Rect,
+    Cloud,
+    Highlight,
+    Text,
+    Step,
+    Pen,
+    Blur,
+}
+
+impl ToolKind {
+    pub const ALL: [Self; 8] = [
+        Self::Arrow,
+        Self::Rect,
+        Self::Cloud,
+        Self::Highlight,
+        Self::Text,
+        Self::Step,
+        Self::Pen,
+        Self::Blur,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackdropPreset {
+    QuietGraphite,
+    ObsidianLime,
+    MidnightSlate,
+    ChampagneWarm,
+    ArcticFrost,
+    None,
+}
+
+impl BackdropPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::QuietGraphite => "Graphite",
+            Self::ObsidianLime => "Obsidian",
+            Self::MidnightSlate => "Slate",
+            Self::ChampagneWarm => "Warm",
+            Self::ArcticFrost => "Frost",
+            Self::None => "Raw",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AspectPreset {
+    Auto,
+    Wide16x9,
+    Slide4x3,
+    Square1x1,
+}
+
+impl AspectPreset {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Wide16x9,
+            Self::Wide16x9 => Self::Slide4x3,
+            Self::Slide4x3 => Self::Square1x1,
+            Self::Square1x1 => Self::Auto,
+        }
+    }
+
+    pub fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Auto => None,
+            Self::Wide16x9 => Some(16.0 / 9.0),
+            Self::Slide4x3 => Some(4.0 / 3.0),
+            Self::Square1x1 => Some(1.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeautifyConfig {
+    pub enabled: bool,
+    pub preset: BackdropPreset,
+    pub aspect: AspectPreset,
+    pub padding: u32,
+    pub radius: f32,
+    pub shadow_blur: u32,
+    pub rim_light: bool,
+}
+
+impl Default for BeautifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: BackdropPreset::QuietGraphite,
+            aspect: AspectPreset::Auto,
+            padding: 56,
+            radius: 16.0,
+            shadow_blur: 24,
+            rim_light: true,
+        }
+    }
+}
+
+impl BeautifyConfig {
+    pub fn compute_layout(&self, src_w: u32, src_h: u32) -> (u32, u32, u32, u32) {
+        if !self.enabled || self.preset == BackdropPreset::None {
+            return (src_w, src_h, 0, 0);
+        }
+        let min_w = src_w + self.padding * 2;
+        let min_h = src_h + self.padding * 2;
+        let (out_w, out_h) = match self.aspect.ratio() {
+            None => (min_w, min_h),
+            Some(target) => {
+                let cur = min_w as f32 / min_h.max(1) as f32;
+                if cur < target {
+                    let w = (min_h as f32 * target).ceil() as u32;
+                    (w.max(min_w), min_h)
+                } else {
+                    let h = (min_w as f32 / target).ceil() as u32;
+                    (min_w, h.max(min_h))
+                }
+            }
+        };
+        let ox = (out_w - src_w) / 2;
+        let oy = (out_h - src_h) / 2;
+        (out_w, out_h, ox, oy)
+    }
+}
+
+/// Interactive handle on a selected annotation for direct drag-to-edit (CleanShot X / Figma style).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleKind {
+    ArrowStart,
+    ArrowMid,
+    ArrowEnd,
+    RectTL,
+    RectTR,
+    RectBL,
+    RectBR,
+    DeleteBtn,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Annotation {
+    Arrow {
+        start: PointF,
+        end: PointF,
+        /// Optional quadratic Bezier control point (drag the midpoint handle to curve ANY arrow!)
+        ctrl: Option<PointF>,
+        color: Rgba,
+        thickness: f32,
+        style: ArrowStyle,
+    },
+    Rect {
+        rect: RectI,
+        color: Rgba,
+        thickness: f32,
+        style: ShapeStyle,
+    },
+    /// Bluebeam / CAD-grade Revision Cloud (Khoanh mây) with crisp scalloped arcs (Box mode)
+    Cloud {
+        rect: RectI,
+        color: Rgba,
+        thickness: f32,
+        arc_size: CloudArcSize,
+    },
+    /// Freehand AutoCAD REVCLOUD-style arbitrary-shape scalloped loop
+    CloudFreehand {
+        points: Vec<PointF>,
+        color: Rgba,
+        thickness: f32,
+        arc_size: CloudArcSize,
+    },
+    Step {
+        pos: PointF,
+        number: u32,
+        color: Rgba,
+        radius: f32,
+    },
+    Blur {
+        rect: RectI,
+        block_size: u32,
+    },
+    Highlight {
+        rect: RectI,
+        color: Rgba,
+    },
+    Pen {
+        points: Vec<PointF>,
+        color: Rgba,
+        thickness: f32,
+    },
+    /// Multi-line Note Card with translucent Frosted Glass / Plain / Solid style
+    Text {
+        pos: PointF,
+        text: String,
+        color: Rgba,
+        font_px: i32,
+        style: TextNoteStyle,
+        /// Rendered text foreground (transparent background RGBA8) supplied by DirectWrite/GDI
+        pill_w: u32,
+        pill_h: u32,
+        pill_rgba: Vec<u8>,
+    },
+}
+
+impl Annotation {
+    /// Visual midpoint of an arrow (at t=0.5 on its curve/straight line, or middle step for Elbow).
+    pub fn arrow_mid_point(
+        start: PointF,
+        end: PointF,
+        ctrl: Option<PointF>,
+        style: ArrowStyle,
+    ) -> PointF {
+        if style == ArrowStyle::Elbow {
+            return elbow_mid_handle(start, end, ctrl);
+        }
+        match ctrl {
+            Some(c) => quad_bezier(start, c, end, 0.5),
+            None => start.lerp(end, 0.5),
+        }
+    }
+
+    pub fn bounds(&self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Arrow {
+                start,
+                end,
+                ctrl,
+                style,
+                ..
+            } => {
+                if *style == ArrowStyle::Elbow {
+                    let pts = elbow_polyline(*start, *end, *ctrl);
+                    let mut x0 = f32::MAX;
+                    let mut y0 = f32::MAX;
+                    let mut x1 = f32::MIN;
+                    let mut y1 = f32::MIN;
+                    for p in pts {
+                        x0 = x0.min(p.x);
+                        y0 = y0.min(p.y);
+                        x1 = x1.max(p.x);
+                        y1 = y1.max(p.y);
+                    }
+                    return (x0, y0, (x1 - x0).max(12.0), (y1 - y0).max(12.0));
+                }
+                let mid = Self::arrow_mid_point(*start, *end, *ctrl, *style);
+                let x0 = start.x.min(end.x).min(mid.x);
+                let y0 = start.y.min(end.y).min(mid.y);
+                let x1 = start.x.max(end.x).max(mid.x);
+                let y1 = start.y.max(end.y).max(mid.y);
+                (x0, y0, (x1 - x0).max(12.0), (y1 - y0).max(12.0))
+            }
+            Self::Rect { rect, .. }
+            | Self::Cloud { rect, .. }
+            | Self::Blur { rect, .. }
+            | Self::Highlight { rect, .. } => {
+                (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32)
+            }
+            Self::Step { pos, radius, .. } => {
+                (pos.x - radius, pos.y - radius, radius * 2.0, radius * 2.0)
+            }
+            Self::Pen { points, .. } | Self::CloudFreehand { points, .. } => {
+                if points.is_empty() {
+                    return (0.0, 0.0, 0.0, 0.0);
+                }
+                let mut x0 = f32::MAX;
+                let mut y0 = f32::MAX;
+                let mut x1 = f32::MIN;
+                let mut y1 = f32::MIN;
+                for p in points {
+                    x0 = x0.min(p.x);
+                    y0 = y0.min(p.y);
+                    x1 = x1.max(p.x);
+                    y1 = y1.max(p.y);
+                }
+                (x0, y0, (x1 - x0).max(10.0), (y1 - y0).max(10.0))
+            }
+            Self::Text {
+                pos,
+                pill_w,
+                pill_h,
+                ..
+            } => (pos.x, pos.y, *pill_w as f32, *pill_h as f32),
+        }
+    }
+
+    /// List interactive control handles in source coordinates for this annotation.
+    pub fn handles(&self) -> Vec<(HandleKind, PointF)> {
+        match self {
+            Self::Arrow {
+                start,
+                end,
+                ctrl,
+                style,
+                ..
+            } => vec![
+                (HandleKind::ArrowStart, *start),
+                (
+                    HandleKind::ArrowMid,
+                    Self::arrow_mid_point(*start, *end, *ctrl, *style),
+                ),
+                (HandleKind::ArrowEnd, *end),
+            ],
+            Self::Rect { rect, .. }
+            | Self::Cloud { rect, .. }
+            | Self::Blur { rect, .. }
+            | Self::Highlight { rect, .. } => {
+                let x0 = rect.x as f32;
+                let y0 = rect.y as f32;
+                let x1 = (rect.x + rect.w) as f32;
+                let y1 = (rect.y + rect.h) as f32;
+                vec![
+                    (HandleKind::RectTL, PointF::new(x0, y0)),
+                    (HandleKind::RectTR, PointF::new(x1, y0)),
+                    (HandleKind::RectBL, PointF::new(x0, y1)),
+                    (HandleKind::RectBR, PointF::new(x1, y1)),
+                ]
+            }
+            Self::Text { pos, pill_w, .. } => vec![(
+                HandleKind::DeleteBtn,
+                PointF::new(pos.x + *pill_w as f32, pos.y),
+            )],
+            Self::Step { pos, radius, .. } => {
+                vec![(
+                    HandleKind::DeleteBtn,
+                    PointF::new(pos.x + radius * 0.9, pos.y - radius * 0.9),
+                )]
+            }
+            Self::Pen { .. } | Self::CloudFreehand { .. } => {
+                let (x, y, w, _) = self.bounds();
+                vec![(HandleKind::DeleteBtn, PointF::new(x + w, y))]
+            }
+        }
+    }
+
+    pub fn hit_test_handle(&self, pt: PointF, rad: f32) -> Option<HandleKind> {
+        for (kind, pos) in self.handles() {
+            if pos.dist(pt) <= rad {
+                return Some(kind);
+            }
+        }
+        None
+    }
+
+    pub fn drag_handle(&mut self, kind: HandleKind, pt: PointF, shift: bool) {
+        match (self, kind) {
+            (
+                Self::Arrow {
+                    start, end, ctrl, ..
+                },
+                HandleKind::ArrowStart,
+            ) => {
+                let old_s = *start;
+                let new_s = if shift { snap_angle_45(*end, pt) } else { pt };
+                if let Some(c) = ctrl {
+                    c.x += (new_s.x - old_s.x) * 0.5;
+                    c.y += (new_s.y - old_s.y) * 0.5;
+                }
+                *start = new_s;
+            }
+            (
+                Self::Arrow {
+                    start, end, ctrl, ..
+                },
+                HandleKind::ArrowEnd,
+            ) => {
+                let old_e = *end;
+                let new_e = if shift { snap_angle_45(*start, pt) } else { pt };
+                if let Some(c) = ctrl {
+                    c.x += (new_e.x - old_e.x) * 0.5;
+                    c.y += (new_e.y - old_e.y) * 0.5;
+                }
+                *end = new_e;
+            }
+            (
+                Self::Arrow {
+                    start,
+                    end,
+                    ctrl,
+                    style,
+                    ..
+                },
+                HandleKind::ArrowMid,
+            ) => {
+                let straight_mid = start.lerp(*end, 0.5);
+                if *style == ArrowStyle::Elbow {
+                    if pt.dist(straight_mid) < 6.0 {
+                        *ctrl = None;
+                    } else {
+                        *ctrl = Some(pt);
+                    }
+                } else if pt.dist(straight_mid) < 6.0 {
+                    *ctrl = None;
+                } else {
+                    *ctrl = Some(ctrl_from_curve_mid(*start, *end, pt));
+                }
+            }
+            (
+                Self::Rect { rect, .. }
+                | Self::Cloud { rect, .. }
+                | Self::Blur { rect, .. }
+                | Self::Highlight { rect, .. },
+                k @ (HandleKind::RectTL
+                | HandleKind::RectTR
+                | HandleKind::RectBL
+                | HandleKind::RectBR),
+            ) => {
+                let (mut x0, mut y0, mut x1, mut y1) = (
+                    rect.x as f32,
+                    rect.y as f32,
+                    (rect.x + rect.w) as f32,
+                    (rect.y + rect.h) as f32,
+                );
+                let anchor = match k {
+                    HandleKind::RectTL => PointF::new(x1, y1),
+                    HandleKind::RectTR => PointF::new(x0, y1),
+                    HandleKind::RectBL => PointF::new(x1, y0),
+                    HandleKind::RectBR => PointF::new(x0, y0),
+                    _ => PointF::new(x0, y0),
+                };
+                let p = if shift { snap_square(anchor, pt) } else { pt };
+                match k {
+                    HandleKind::RectTL => {
+                        x0 = p.x;
+                        y0 = p.y;
+                    }
+                    HandleKind::RectTR => {
+                        x1 = p.x;
+                        y0 = p.y;
+                    }
+                    HandleKind::RectBL => {
+                        x0 = p.x;
+                        y1 = p.y;
+                    }
+                    HandleKind::RectBR => {
+                        x1 = p.x;
+                        y1 = p.y;
+                    }
+                    _ => {}
+                }
+                *rect = RectI::from_points(
+                    x0.round() as i32,
+                    y0.round() as i32,
+                    x1.round() as i32,
+                    y1.round() as i32,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub fn hit_test(&self, pt: PointF, pad: f32) -> bool {
+        match self {
+            Self::Arrow {
+                start,
+                end,
+                ctrl,
+                style,
+                ..
+            } => {
+                let tol = pad.max(14.0);
+                if *style == ArrowStyle::Elbow {
+                    let pts = elbow_polyline(*start, *end, *ctrl);
+                    return pts
+                        .windows(2)
+                        .any(|w| dist_to_segment(pt, w[0], w[1]) <= tol);
+                }
+                if let Some(c) = ctrl {
+                    let mut prev = *start;
+                    for i in 1..=12 {
+                        let cur = quad_bezier(*start, *c, *end, i as f32 / 12.0);
+                        if dist_to_segment(pt, prev, cur) <= tol {
+                            return true;
+                        }
+                        prev = cur;
+                    }
+                    false
+                } else {
+                    dist_to_segment(pt, *start, *end) <= tol
+                }
+            }
+            Self::Step { pos, radius, .. } => pos.dist(pt) <= radius + pad * 0.6,
+            Self::Rect {
+                rect,
+                style: ShapeStyle::FilledBox,
+                ..
+            } => {
+                pt.x >= rect.x as f32 - pad * 0.4
+                    && pt.x <= (rect.x + rect.w) as f32 + pad * 0.4
+                    && pt.y >= rect.y as f32 - pad * 0.4
+                    && pt.y <= (rect.y + rect.h) as f32 + pad * 0.4
+            }
+            Self::Rect { rect, .. } | Self::Cloud { rect, .. } => {
+                let x0 = rect.x as f32;
+                let y0 = rect.y as f32;
+                let x1 = (rect.x + rect.w) as f32;
+                let y1 = (rect.y + rect.h) as f32;
+                let p = pad * 1.15;
+                let inside_outer =
+                    pt.x >= x0 - p && pt.x <= x1 + p && pt.y >= y0 - p && pt.y <= y1 + p;
+                let inside_inner = pt.x > x0 + p && pt.x < x1 - p && pt.y > y0 + p && pt.y < y1 - p;
+                inside_outer && !inside_inner
+            }
+            Self::Blur { rect, .. } | Self::Highlight { rect, .. } => {
+                pt.x >= rect.x as f32 - pad * 0.4
+                    && pt.x <= (rect.x + rect.w) as f32 + pad * 0.4
+                    && pt.y >= rect.y as f32 - pad * 0.4
+                    && pt.y <= (rect.y + rect.h) as f32 + pad * 0.4
+            }
+            Self::CloudFreehand { points, .. } => {
+                let tol = pad.max(16.0);
+                if points.len() < 2 {
+                    return false;
+                }
+                let on_edges = points
+                    .windows(2)
+                    .any(|w| dist_to_segment(pt, w[0], w[1]) <= tol);
+                on_edges || dist_to_segment(pt, *points.last().unwrap(), points[0]) <= tol
+            }
+            Self::Pen { points, .. } => points
+                .windows(2)
+                .any(|w| dist_to_segment(pt, w[0], w[1]) <= pad.max(12.0)),
+            Self::Text {
+                pos,
+                pill_w,
+                pill_h,
+                ..
+            } => {
+                pt.x >= pos.x - pad * 0.4
+                    && pt.x <= pos.x + *pill_w as f32 + pad * 0.4
+                    && pt.y >= pos.y - pad * 0.4
+                    && pt.y <= pos.y + *pill_h as f32 + pad * 0.4
+            }
+        }
+    }
+
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        match self {
+            Self::Arrow {
+                start, end, ctrl, ..
+            } => {
+                start.x += dx;
+                start.y += dy;
+                end.x += dx;
+                end.y += dy;
+                if let Some(c) = ctrl {
+                    c.x += dx;
+                    c.y += dy;
+                }
+            }
+            Self::Rect { rect, .. }
+            | Self::Cloud { rect, .. }
+            | Self::Blur { rect, .. }
+            | Self::Highlight { rect, .. } => {
+                rect.x = (rect.x as f32 + dx).round() as i32;
+                rect.y = (rect.y as f32 + dy).round() as i32;
+            }
+            Self::Step { pos, .. } | Self::Text { pos, .. } => {
+                pos.x += dx;
+                pos.y += dy;
+            }
+            Self::Pen { points, .. } | Self::CloudFreehand { points, .. } => {
+                for p in points {
+                    p.x += dx;
+                    p.y += dy;
+                }
+            }
+        }
+    }
+
+    pub fn set_color(&mut self, new_col: Rgba) -> bool {
+        match self {
+            Self::Arrow { color, .. }
+            | Self::Rect { color, .. }
+            | Self::Cloud { color, .. }
+            | Self::CloudFreehand { color, .. }
+            | Self::Step { color, .. }
+            | Self::Highlight { color, .. }
+            | Self::Pen { color, .. }
+            | Self::Text { color, .. } => {
+                *color = new_col;
+                true
+            }
+            Self::Blur { .. } => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DocSnapshot {
+    source: Option<ImageBuf>,
+    annotations: Vec<Annotation>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Document {
+    pub source: ImageBuf,
+    pub annotations: Vec<Annotation>,
+    undo_stack: Vec<DocSnapshot>,
+    redo_stack: Vec<DocSnapshot>,
+    pub beautify: BeautifyConfig,
+    pub annotation_shadow: bool,
+}
+
+impl Document {
+    pub fn new(source: ImageBuf) -> Self {
+        Self {
+            source,
+            annotations: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            beautify: BeautifyConfig::default(),
+            annotation_shadow: true,
+        }
+    }
+
+    pub fn snapshot(&mut self) {
+        self.undo_stack.push(DocSnapshot {
+            source: None,
+            annotations: self.annotations.clone(),
+        });
+        if self.undo_stack.len() > 40 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    /// Crop the source screenshot to `rect` and shift all existing annotations cleanly (full Ctrl+Z undo!).
+    pub fn crop(&mut self, rect: RectI) -> bool {
+        let r = rect.clamp(self.source.width, self.source.height);
+        if r.w < 16 || r.h < 16 {
+            return false;
+        }
+        if r.x == 0
+            && r.y == 0
+            && r.w as u32 == self.source.width
+            && r.h as u32 == self.source.height
+        {
+            return false;
+        }
+        self.undo_stack.push(DocSnapshot {
+            source: Some(self.source.clone()),
+            annotations: self.annotations.clone(),
+        });
+        if self.undo_stack.len() > 40 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+
+        self.source = self.source.crop(r);
+        let dx = -(r.x as f32);
+        let dy = -(r.y as f32);
+        for ann in &mut self.annotations {
+            ann.translate(dx, dy);
+        }
+        true
+    }
+
+    pub fn push(&mut self, ann: Annotation) {
+        self.snapshot();
+        self.annotations.push(ann);
+    }
+
+    pub fn push_batch(&mut self, anns: Vec<Annotation>) {
+        if anns.is_empty() {
+            return;
+        }
+        self.snapshot();
+        self.annotations.extend(anns);
+    }
+
+    pub fn remove_at(&mut self, idx: usize) -> bool {
+        if idx >= self.annotations.len() {
+            return false;
+        }
+        self.snapshot();
+        self.annotations.remove(idx);
+        true
+    }
+
+    pub fn hit_test(&self, pt: PointF, pad: f32) -> Option<usize> {
+        self.annotations
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, a)| a.hit_test(pt, pad))
+            .map(|(i, _)| i)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            let saved_src = prev
+                .source
+                .map(|old_src| std::mem::replace(&mut self.source, old_src));
+            let saved_anns = std::mem::replace(&mut self.annotations, prev.annotations);
+            self.redo_stack.push(DocSnapshot {
+                source: saved_src,
+                annotations: saved_anns,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some(next) = self.redo_stack.pop() {
+            let saved_src = next
+                .source
+                .map(|new_src| std::mem::replace(&mut self.source, new_src));
+            let saved_anns = std::mem::replace(&mut self.annotations, next.annotations);
+            self.undo_stack.push(DocSnapshot {
+                source: saved_src,
+                annotations: saved_anns,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn next_step_number(&self) -> u32 {
+        self.annotations
+            .iter()
+            .filter_map(|a| match a {
+                Annotation::Step { number, .. } => Some(*number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    pub fn toggle_beautify(&mut self) {
+        self.beautify.enabled = !self.beautify.enabled;
+    }
+
+    pub fn frame_label(&self) -> &'static str {
+        if !self.beautify.enabled {
+            "Raw"
+        } else {
+            self.beautify.preset.label()
+        }
+    }
+
+    pub fn cycle_aspect(&mut self) {
+        self.beautify.enabled = true;
+        self.beautify.aspect = self.beautify.aspect.next();
+    }
+
+    pub fn adjust_padding(&mut self, delta: i32) {
+        let next = (self.beautify.padding as i32 + delta).clamp(24, 220) as u32;
+        self.beautify.padding = next;
+        self.beautify.enabled = true;
+    }
+}

@@ -1,0 +1,263 @@
+//! Native Win32 file/folder dialogs (`Save As...`, `Change Folder...`) and safe Recycle-Bin
+//! cleanup for old `DahodoShot_*.png` captures — zero external crates, zero PowerShell overhead.
+
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use shot_core::Rgba;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, GetSaveFileNameW,
+    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Shell::{
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FO_DELETE, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHBrowseForFolderW, SHFILEOPSTRUCTW,
+    SHFileOperationW, SHGetPathFromIDListW,
+};
+
+use crate::icon::wide;
+
+/// Open native Windows 16.7M color picker (`ChooseColorW`) pre-seeded with Dahodo Shot's palette.
+pub fn pick_custom_color(owner: HWND, initial: Rgba) -> Option<Rgba> {
+    let mut custom = [0x0024_2830u32; 16];
+    for (i, c) in Rgba::PALETTE.iter().enumerate() {
+        custom[i] = (c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16);
+    }
+    let init_ref = (initial.r as u32) | ((initial.g as u32) << 8) | ((initial.b as u32) << 16);
+    unsafe {
+        let mut cc: CHOOSECOLORW = std::mem::zeroed();
+        cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
+        cc.hwndOwner = owner;
+        cc.rgbResult = init_ref;
+        cc.lpCustColors = custom.as_mut_ptr();
+        cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
+        if ChooseColorW(&mut cc) != 0 {
+            let rgb = cc.rgbResult;
+            return Some(Rgba::new(
+                (rgb & 0xFF) as u8,
+                ((rgb >> 8) & 0xFF) as u8,
+                ((rgb >> 16) & 0xFF) as u8,
+                255,
+            ));
+        }
+    }
+    None
+}
+
+/// Open native Windows `Save As...` dialog for saving a PNG screenshot into any project folder.
+pub fn pick_save_png_path(owner: HWND, default_dir: &Path, default_name: &str) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 4096];
+    let def_w = wide(default_name);
+    let n = def_w.len().min(file_buf.len() - 1);
+    file_buf[..n].copy_from_slice(&def_w[..n]);
+
+    let mut filter: Vec<u16> = Vec::new();
+    filter.extend("PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0\0".encode_utf16());
+    let init_dir = wide(&default_dir.to_string_lossy());
+    let def_ext = wide("png");
+
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrInitialDir = init_dir.as_ptr();
+        ofn.lpstrDefExt = def_ext.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+        if GetSaveFileNameW(&mut ofn) != 0 {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if end > 0 {
+                return Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])));
+            }
+        }
+    }
+    None
+}
+
+/// Open native Windows folder picker (`SHBrowseForFolderW` modern style) for choosing `save_dir`.
+pub fn pick_folder(owner: HWND, title: &str) -> Option<PathBuf> {
+    let title_w = wide(title);
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let need_uninit = hr >= 0;
+
+        let mut bi: BROWSEINFOW = std::mem::zeroed();
+        bi.hwndOwner = owner;
+        bi.lpszTitle = title_w.as_ptr();
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+
+        let pidl = SHBrowseForFolderW(&bi);
+        let result = if !pidl.is_null() {
+            let mut path_buf = vec![0u16; 1024];
+            let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) != 0;
+            CoTaskMemFree(pidl as *const _);
+            if ok {
+                let end = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                if end > 0 {
+                    Some(PathBuf::from(String::from_utf16_lossy(&path_buf[..end])))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if need_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+/// Move `DahodoShot_*.png` files older than `max_age_days` directly inside `dir` safely into
+/// the Windows Recycle Bin (`FO_DELETE | FOF_ALLOWUNDO`). Never touches other user files.
+pub fn cleanup_old_captures(dir: &Path, max_age_days: u32) -> usize {
+    if max_age_days == 0 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let max_age = Duration::from_secs(max_age_days as u64 * 86_400);
+    let now = SystemTime::now();
+    let mut to_recycle: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("DahodoShot_") || !name.ends_with(".png") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(mtime) = meta.modified()
+            && let Ok(age) = now.duration_since(mtime)
+            && age >= max_age
+        {
+            to_recycle.push(path);
+        }
+    }
+
+    if to_recycle.is_empty() {
+        return 0;
+    }
+
+    // Build double-null-terminated UTF-16 list for SHFileOperationW
+    let mut from_w: Vec<u16> = Vec::new();
+    for p in &to_recycle {
+        from_w.extend(p.to_string_lossy().encode_utf16());
+        from_w.push(0);
+    }
+    from_w.push(0);
+
+    unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.wFunc = FO_DELETE;
+        op.pFrom = from_w.as_ptr();
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+        if SHFileOperationW(&mut op) == 0 {
+            to_recycle.len()
+        } else {
+            0
+        }
+    }
+}
+
+const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE_NAME: &str = "DahodoShot";
+
+/// Check if `DahodoShot` is registered in `HKCU\...\Run` for automatic startup on sign-in.
+pub fn is_autostart_enabled() -> bool {
+    let subkey = wide(RUN_REG_PATH);
+    let val_name = wide(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        ) != 0
+        {
+            return false;
+        }
+        let mut typ = 0u32;
+        let mut len = 0u32;
+        let exists = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut typ,
+            std::ptr::null_mut(),
+            &mut len,
+        ) == 0
+            && len > 2;
+        RegCloseKey(hkey);
+        exists
+    }
+}
+
+/// Enable or disable `Start with Windows` via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+/// pointing to the current executable path (portable single-exe friendly, zero admin required).
+pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
+    let subkey = wide(RUN_REG_PATH);
+    let val_name = wide(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
+        if rc != 0 {
+            return Err(format!("RegOpenKeyExW failed: {rc}"));
+        }
+        let res = if enable {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cmd = format!("\"{}\"", exe.to_string_lossy());
+            let cmd_w = wide(&cmd);
+            let bytes = (cmd_w.len() * 2) as u32;
+            let s_rc = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                cmd_w.as_ptr() as *const u8,
+                bytes,
+            );
+            if s_rc == 0 {
+                Ok(())
+            } else {
+                Err(format!("RegSetValueExW failed: {s_rc}"))
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, val_name.as_ptr());
+            Ok(())
+        };
+        RegCloseKey(hkey);
+        res
+    }
+}

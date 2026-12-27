@@ -1,0 +1,1786 @@
+//! GPU-native Direct2D + DirectWrite + Windows 11 Live Acrylic/Mica Glass rendering layer
+//! modeled directly after Smooth's visual craft (`Segoe UI Variable Text`, `Segoe Fluent Icons`,
+//! hardware-accelerated rounded glass pills, smooth toggle switches, segmented controls, and handles).
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+use shot_core::{
+    ArrowStyle, ImageBuf, PointF, Rgba, ShapeStyle, build_cloud_scallops,
+    build_freehand_cloud_scallops, default_arrow_ctrl, elbow_polyline,
+};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::core::HSTRING;
+
+#[derive(Clone, Copy, Debug)]
+pub struct D2dColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl D2dColor {
+    pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a,
+        }
+    }
+
+    pub fn from_shot(c: Rgba, a: f32) -> Self {
+        Self::rgba(c.r, c.g, c.b, a)
+    }
+
+    fn raw(self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: self.a,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Cloak/uncloak a window in DWM so we can finish GPU Direct2D Frame 0 BEFORE revealing it
+/// (eliminates 100% of Win32 white-flash frames when opening Editor or Settings!).
+pub fn set_window_cloaked(hwnd_raw: *mut c_void, cloaked: bool) {
+    let hwnd = HWND(hwnd_raw);
+    let val: i32 = if cloaked { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &val as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// Apply Windows 11 Smooth-grade frameless rounded Acrylic/Mica glass to an HWND.
+pub fn enable_win11_glass_backdrop(hwnd_raw: *mut c_void) {
+    let hwnd = HWND(hwnd_raw);
+    unsafe {
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        // DWMWCP_ROUND = 2 (native crisp Win11 rounded corners)
+        let round: u32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &round as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        // Subtle dark obsidian glass border (lets our own 1px Smooth specular rim shine cleanly)
+        let border: u32 = 0x0024_2220;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        // Extend DWM glass sheet over entire client area so alpha=0 pixels show live Acrylic!
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        // DWMSBT_TRANSIENTWINDOW = 3 (True live Acrylic frosted blur behind the entire app!)
+        let acrylic: u32 = 3;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &acrylic as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+pub struct D2dRenderer {
+    factory: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    rt: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    round_stroke: ID2D1StrokeStyle,
+    dashed_stroke: ID2D1StrokeStyle,
+    formats: HashMap<(u32, u16, TextAlign, bool), IDWriteTextFormat>,
+    canvas_bmp: Option<ID2D1Bitmap>,
+    bmp_size: (u32, u32),
+    rt_size: (u32, u32),
+}
+
+impl D2dRenderer {
+    pub fn new() -> Result<Self, String> {
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 1.0,
+                ..Default::default()
+            };
+            let round_stroke = factory
+                .CreateStrokeStyle(&props, None)
+                .map_err(|e| format!("CreateStrokeStyle failed: {e}"))?;
+            let dash_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 1.0,
+                dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                dashOffset: 0.0,
+            };
+            let dashes = [2.6f32, 2.0f32];
+            let dashed_stroke = factory
+                .CreateStrokeStyle(&dash_props, Some(&dashes))
+                .map_err(|e| format!("CreateStrokeStyle(dashed) failed: {e}"))?;
+            Ok(Self {
+                factory,
+                dwrite,
+                rt: None,
+                brush: None,
+                round_stroke,
+                dashed_stroke,
+                formats: HashMap::new(),
+                canvas_bmp: None,
+                bmp_size: (0, 0),
+                rt_size: (0, 0),
+            })
+        }
+    }
+
+    pub fn ensure_target(&mut self, hwnd_raw: *mut c_void, w: u32, h: u32) -> Result<(), String> {
+        let w = w.max(1);
+        let h = h.max(1);
+        if let Some(ref rt) = self.rt {
+            if self.rt_size != (w, h) {
+                unsafe {
+                    let _ = rt.Resize(&D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    });
+                }
+                self.rt_size = (w, h);
+            }
+            return Ok(());
+        }
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: HWND(hwnd_raw),
+            pixelSize: D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+
+        unsafe {
+            let rt = self
+                .factory
+                .CreateHwndRenderTarget(&rt_props, &hwnd_props)
+                .map_err(|e| format!("CreateHwndRenderTarget failed: {e}"))?;
+            let brush = rt
+                .CreateSolidColorBrush(&D2dColor::rgba(255, 255, 255, 1.0).raw(), None)
+                .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
+            self.rt = Some(rt);
+            self.brush = Some(brush);
+            self.rt_size = (w, h);
+            self.canvas_bmp = None;
+        }
+        Ok(())
+    }
+
+    pub fn upload_canvas(&mut self, img: &ImageBuf) {
+        let Some(ref rt) = self.rt else {
+            return;
+        };
+        // Convert straight RGBA8 -> premultiplied BGRA8 for GPU Direct2D bitmap
+        let mut bgra = vec![0u8; img.data.len()];
+        for (s, d) in img
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = s[3] as u16;
+            d[0] = ((s[2] as u16 * a + 127) / 255) as u8;
+            d[1] = ((s[1] as u16 * a + 127) / 255) as u8;
+            d[2] = ((s[0] as u16 * a + 127) / 255) as u8;
+            d[3] = s[3];
+        }
+
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let pitch = img.width * 4;
+        unsafe {
+            if let Ok(bmp) = rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: img.width,
+                    height: img.height,
+                },
+                Some(bgra.as_ptr() as *const c_void),
+                pitch,
+                &props,
+            ) {
+                self.canvas_bmp = Some(bmp);
+                self.bmp_size = (img.width, img.height);
+            }
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        if let Some(ref rt) = self.rt {
+            let (rw, rh) = (self.rt_size.0 as f32, self.rt_size.1 as f32);
+            unsafe {
+                rt.BeginDraw();
+                // 1. Clear to alpha=0 so Windows 11 Live Acrylic frosted blur renders underneath
+                rt.Clear(Some(&D2dColor::rgba(0, 0, 0, 0.0).raw()));
+
+                // 2. Smooth's exact smoked-obsidian dark glass gradient wash (from fursonek/smooth
+                //    Palette::new dark tint: deep cool obsidian top -> deeper velvet bottom) so the
+                //    window is rich dark smoked glass instead of Windows 11's pale gray Acrylic!
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2dColor::rgba(14, 17, 19, 0.60).raw(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2dColor::rgba(8, 10, 12, 0.74).raw(),
+                    },
+                ];
+                if let Ok(sc) =
+                    rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                    && let Ok(grad) = rt.CreateLinearGradientBrush(
+                        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                            endPoint: D2D_POINT_2F { x: 0.0, y: rh },
+                        },
+                        None,
+                        &sc,
+                    )
+                {
+                    let rect = D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: rw,
+                        bottom: rh,
+                    };
+                    rt.FillRectangle(&rect, &grad);
+                }
+
+                // 3. Smooth's crisp 1px outer specular glass rim (`Palette.rim = WHITE.alpha(0.14)`)
+                if let Some(ref b) = self.brush {
+                    b.SetColor(&D2dColor::rgba(255, 255, 255, 0.13).raw());
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: 0.5,
+                            top: 0.5,
+                            right: (rw - 0.5).max(1.0),
+                            bottom: (rh - 0.5).max(1.0),
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    rt.DrawRoundedRectangle(&rr, b, 1.0, Some(&self.round_stroke));
+                }
+            }
+        }
+    }
+
+    pub fn end_frame(&mut self) {
+        let recreate = if let Some(ref rt) = self.rt {
+            unsafe { rt.EndDraw(None, None).is_err() }
+        } else {
+            false
+        };
+        if recreate {
+            self.rt = None;
+            self.brush = None;
+            self.canvas_bmp = None;
+        }
+    }
+
+    pub fn push_clip(&self, x: f32, y: f32, w: f32, h: f32) {
+        if let Some(ref rt) = self.rt {
+            let rect = D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+            unsafe {
+                rt.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        if let Some(ref rt) = self.rt {
+            unsafe {
+                rt.PopAxisAlignedClip();
+            }
+        }
+    }
+
+    pub fn draw_canvas_bitmap(&self, x: f32, y: f32, w: f32, h: f32) {
+        let (Some(rt), Some(bmp)) = (&self.rt, &self.canvas_bmp) else {
+            return;
+        };
+        let dst = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        unsafe {
+            rt.DrawBitmap(
+                bmp,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rgba_overlay(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        img_w: u32,
+        img_h: u32,
+        rgba: &[u8],
+    ) {
+        let Some(ref rt) = self.rt else {
+            return;
+        };
+        let mut bgra = vec![0u8; rgba.len()];
+        for (s, d) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = s[3] as u16;
+            d[0] = ((s[2] as u16 * a + 127) / 255) as u8;
+            d[1] = ((s[1] as u16 * a + 127) / 255) as u8;
+            d[2] = ((s[0] as u16 * a + 127) / 255) as u8;
+            d[3] = s[3];
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            if let Ok(bmp) = rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: img_w,
+                    height: img_h,
+                },
+                Some(bgra.as_ptr() as *const c_void),
+                img_w * 4,
+                &props,
+            ) {
+                let dst = D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                };
+                rt.DrawBitmap(
+                    &bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn set_color(&self, col: D2dColor) -> Option<&ID2D1SolidColorBrush> {
+        let b = self.brush.as_ref()?;
+        unsafe { b.SetColor(&col.raw()) };
+        Some(b)
+    }
+
+    pub fn fill_rounded_rect(&self, x: f32, y: f32, w: f32, h: f32, rad: f32, col: D2dColor) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            radiusX: rad,
+            radiusY: rad,
+        };
+        unsafe { rt.FillRoundedRectangle(&rr, b) };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_rounded_rect(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        col: D2dColor,
+        stroke_w: f32,
+    ) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            radiusX: rad,
+            radiusY: rad,
+        };
+        unsafe { rt.DrawRoundedRectangle(&rr, b, stroke_w, Some(&self.round_stroke)) };
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, col: D2dColor) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let el = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe { rt.FillEllipse(&el, b) };
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, col: D2dColor, stroke_w: f32) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let el = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe { rt.DrawEllipse(&el, b, stroke_w, Some(&self.round_stroke)) };
+    }
+
+    pub fn draw_line(&self, p0: PointF, p1: PointF, col: D2dColor, stroke_w: f32) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        unsafe {
+            rt.DrawLine(
+                D2D_POINT_2F { x: p0.x, y: p0.y },
+                D2D_POINT_2F { x: p1.x, y: p1.y },
+                b,
+                stroke_w,
+                Some(&self.round_stroke),
+            );
+        }
+    }
+
+    /// Draw a Smooth-style elevated floating glass pill/card with 2-layer ambient shadow & specular rim.
+    pub fn draw_glass_surface(&self, x: f32, y: f32, w: f32, h: f32, rad: f32, scale: f32) {
+        // Soft ambient + tight contact shadow (Smooth style)
+        self.fill_rounded_rect(
+            x - 2.0 * scale,
+            y + 5.0 * scale,
+            w + 4.0 * scale,
+            h + 2.0 * scale,
+            rad + 2.0 * scale,
+            D2dColor::rgba(0, 0, 0, 0.34),
+        );
+        self.fill_rounded_rect(x, y + 2.0 * scale, w, h, rad, D2dColor::rgba(0, 0, 0, 0.42));
+        // Deep smoked obsidian capsule body matching Smooth's floating islands
+        self.fill_rounded_rect(x, y, w, h, rad, D2dColor::rgba(14, 17, 20, 0.78));
+        // Crisp 1px Smooth specular rim (`Palette.rim = WHITE.alpha(0.16)`)
+        self.stroke_rounded_rect(
+            x + 0.5,
+            y + 0.5,
+            w - 1.0,
+            h - 1.0,
+            rad,
+            D2dColor::rgba(255, 255, 255, 0.16),
+            1.0 * scale.min(1.4),
+        );
+    }
+
+    /// Draw a subtle Smooth-style inner grouped card (`card = WHITE.alpha(0.065)`, `line = WHITE.alpha(0.09)`).
+    #[allow(dead_code)]
+    pub fn draw_grouped_card(&self, x: f32, y: f32, w: f32, h: f32, rad: f32, scale: f32) {
+        self.fill_rounded_rect(x, y, w, h, rad, D2dColor::rgba(255, 255, 255, 0.065));
+        self.stroke_rounded_rect(
+            x + 0.5,
+            y + 0.5,
+            w - 1.0,
+            h - 1.0,
+            rad,
+            D2dColor::rgba(255, 255, 255, 0.09),
+            1.0 * scale.min(1.3),
+        );
+    }
+
+    /// Draw the distinct Dahodo Shot precision viewfinder badge (separate from Dahodo `d.`).
+    pub fn draw_mini_viewfinder_logo(&self, x: f32, y: f32, sz: f32, accent: Rgba) {
+        let rad = sz * 0.26;
+        self.fill_rounded_rect(x, y, sz, sz, rad, D2dColor::rgba(20, 23, 30, 0.88));
+        self.stroke_rounded_rect(
+            x + 0.5,
+            y + 0.5,
+            sz - 1.0,
+            sz - 1.0,
+            rad,
+            D2dColor::rgba(255, 255, 255, 0.18),
+            1.0,
+        );
+        let m = sz * 0.25;
+        let arm = sz * 0.19;
+        let sw = (sz * 0.082).max(1.4);
+        let c = D2dColor::rgba(244, 246, 250, 0.96);
+        self.draw_line(
+            PointF::new(x + m, y + m + arm),
+            PointF::new(x + m, y + m),
+            c,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + m, y + m),
+            PointF::new(x + m + arm, y + m),
+            c,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + sz - m - arm, y + m),
+            PointF::new(x + sz - m, y + m),
+            c,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + sz - m, y + m),
+            PointF::new(x + sz - m, y + m + arm),
+            c,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + m, y + sz - m - arm),
+            PointF::new(x + m, y + sz - m),
+            c,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + m, y + sz - m),
+            PointF::new(x + m + arm, y + sz - m),
+            c,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + sz - m - arm, y + sz - m),
+            PointF::new(x + sz - m, y + sz - m),
+            c,
+            sw,
+        );
+        self.draw_line(
+            PointF::new(x + sz - m, y + sz - m - arm),
+            PointF::new(x + sz - m, y + sz - m),
+            c,
+            sw,
+        );
+        self.fill_circle(
+            x + sz * 0.5,
+            y + sz * 0.5,
+            sz * 0.135,
+            D2dColor::from_shot(accent, 1.0),
+        );
+    }
+
+    /// Draw a Smooth toggle switch pill (luminous accent track + crisp high-contrast thumb).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_toggle_switch(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        on: bool,
+        accent: Rgba,
+        scale: f32,
+    ) {
+        let rad = h * 0.5;
+        let track_col = if on {
+            D2dColor::from_shot(accent, 0.96)
+        } else {
+            D2dColor::rgba(255, 255, 255, 0.14)
+        };
+        self.fill_rounded_rect(x, y, w, h, rad, track_col);
+        if !on {
+            self.stroke_rounded_rect(
+                x + 0.5,
+                y + 0.5,
+                w - 1.0,
+                h - 1.0,
+                rad,
+                D2dColor::rgba(255, 255, 255, 0.16),
+                1.0,
+            );
+        }
+        let thumb_r = (h * 0.5) - 3.0 * scale;
+        let cx = if on { x + w - rad } else { x + rad };
+        let cy = y + rad;
+        let thumb_col = if on && accent.is_bright() {
+            D2dColor::rgba(14, 16, 20, 0.96)
+        } else {
+            D2dColor::rgba(248, 250, 252, 0.96)
+        };
+        self.fill_circle(cx, cy, thumb_r.max(3.0), thumb_col);
+    }
+
+    /// Draw a Figma/CleanShot interactive drag handle (crisp white dot, or live Accent for midpoint).
+    pub fn draw_handle(&self, cx: f32, cy: f32, scale: f32, accent: Option<Rgba>, hovered: bool) {
+        let r = (if hovered { 6.2 } else { 5.0 }) * scale;
+        self.fill_circle(
+            cx,
+            cy + 1.2 * scale,
+            r + 1.5 * scale,
+            D2dColor::rgba(0, 0, 0, 0.45),
+        );
+        let fill = match accent {
+            Some(c) => D2dColor::from_shot(c, 1.0),
+            None => D2dColor::rgba(248, 250, 252, 1.0),
+        };
+        self.fill_circle(cx, cy, r, fill);
+        self.stroke_circle(cx, cy, r, D2dColor::rgba(16, 18, 24, 0.92), 1.6 * scale);
+    }
+
+    /// GPU-accelerated live arrow preview matching all 6 `shot-core` styles (`Sleek`, `Curved`,
+    /// `Classic`, `Double`, `Dashed`, `Elbow`) + custom dragged `ctrl`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_live_arrow(
+        &self,
+        start: PointF,
+        end: PointF,
+        ctrl: Option<PointF>,
+        col: Rgba,
+        thickness: f32,
+        style: ArrowStyle,
+        shadow: bool,
+    ) {
+        let (Some(rt), Some(b)) = (&self.rt, &self.brush) else {
+            return;
+        };
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 4.0 {
+            return;
+        }
+
+        let draw_filled_head = |tip: PointF, ux: f32, uy: f32, hlen: f32, hw: f32| unsafe {
+            let px = -uy;
+            let py = ux;
+            if let Ok(geo) = self.factory.CreatePathGeometry()
+                && let Ok(sink) = geo.Open()
+            {
+                sink.BeginFigure(
+                    D2D_POINT_2F { x: tip.x, y: tip.y },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                sink.AddLine(D2D_POINT_2F {
+                    x: tip.x - ux * hlen + px * hw,
+                    y: tip.y - uy * hlen + py * hw,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: tip.x - ux * (hlen * 0.76),
+                    y: tip.y - uy * (hlen * 0.76),
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: tip.x - ux * hlen - px * hw,
+                    y: tip.y - uy * hlen - py * hw,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+                b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+                rt.FillGeometry(&geo, b, None);
+            }
+        };
+
+        // 1. Stepped 3-segment Z-Elbow (`──┐ │ └──→`) matching `shot-core` pixel-for-pixel
+        if style == ArrowStyle::Elbow && dx.abs() >= 6.0 && dy.abs() >= 6.0 {
+            let [p0, p1, p2, p3] = elbow_polyline(start, end, ctrl);
+            let l1 = p0.dist(p1);
+            let l2 = p1.dist(p2);
+            let l3 = p2.dist(p3);
+            let (tip_ux, tip_uy, tip_leg) = if l3 >= 4.0 {
+                ((p3.x - p2.x) / l3, (p3.y - p2.y) / l3, l3)
+            } else if l2 >= 4.0 {
+                ((p2.x - p1.x) / l2, (p2.y - p1.y) / l2, l2)
+            } else {
+                (dx / len, dy / len, len)
+            };
+            let head_len = (thickness * 4.2).max(14.0).min(tip_leg.max(10.0) * 0.65);
+            let head_w = head_len * 0.56;
+            let shaft_end = PointF::new(
+                p3.x - tip_ux * (head_len * 0.72),
+                p3.y - tip_uy * (head_len * 0.72),
+            );
+            let f1 = if l1 >= 6.0 && l2 >= 6.0 {
+                10.0f32.min(l1 * 0.40).min(l2 * 0.40)
+            } else {
+                0.0
+            };
+            let (u1x, u1y) = if l1 >= 1.0 {
+                ((p1.x - p0.x) / l1, (p1.y - p0.y) / l1)
+            } else {
+                (0.0, 0.0)
+            };
+            let (u2x, u2y) = if l2 >= 1.0 {
+                ((p2.x - p1.x) / l2, (p2.y - p1.y) / l2)
+            } else {
+                (0.0, 0.0)
+            };
+            let rem3 = p2.dist(shaft_end);
+            let f2 = if l2 >= 6.0 && rem3 >= 6.0 {
+                10.0f32.min((l2 - f1).max(0.0) * 0.48).min(rem3 * 0.45)
+            } else {
+                0.0
+            };
+
+            unsafe {
+                if let Ok(shaft_geo) = self.factory.CreatePathGeometry()
+                    && let Ok(sink) = shaft_geo.Open()
+                {
+                    sink.BeginFigure(D2D_POINT_2F { x: p0.x, y: p0.y }, D2D1_FIGURE_BEGIN_HOLLOW);
+                    if f1 >= 2.0 {
+                        sink.AddLine(D2D_POINT_2F {
+                            x: p1.x - u1x * f1,
+                            y: p1.y - u1y * f1,
+                        });
+                        sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                            point1: D2D_POINT_2F { x: p1.x, y: p1.y },
+                            point2: D2D_POINT_2F {
+                                x: p1.x + u2x * f1,
+                                y: p1.y + u2y * f1,
+                            },
+                        });
+                    } else if l1 >= 1.0 {
+                        sink.AddLine(D2D_POINT_2F { x: p1.x, y: p1.y });
+                    }
+                    if f2 >= 2.0 {
+                        let u3x = (shaft_end.x - p2.x) / rem3;
+                        let u3y = (shaft_end.y - p2.y) / rem3;
+                        sink.AddLine(D2D_POINT_2F {
+                            x: p2.x - u2x * f2,
+                            y: p2.y - u2y * f2,
+                        });
+                        sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                            point1: D2D_POINT_2F { x: p2.x, y: p2.y },
+                            point2: D2D_POINT_2F {
+                                x: p2.x + u3x * f2,
+                                y: p2.y + u3y * f2,
+                            },
+                        });
+                    } else if l2 >= 1.0 {
+                        sink.AddLine(D2D_POINT_2F { x: p2.x, y: p2.y });
+                    }
+                    sink.AddLine(D2D_POINT_2F {
+                        x: shaft_end.x,
+                        y: shaft_end.y,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    if shadow {
+                        b.SetColor(&D2dColor::rgba(0, 0, 0, 0.36).raw());
+                        rt.DrawGeometry(&shaft_geo, b, thickness + 3.2, Some(&self.round_stroke));
+                    }
+                    b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+                    rt.DrawGeometry(&shaft_geo, b, thickness.max(2.4), Some(&self.round_stroke));
+                }
+            }
+            draw_filled_head(p3, tip_ux, tip_uy, head_len, head_w);
+            return;
+        }
+
+        // 1b. Clean Line (no arrowhead, straight or bent via midpoint dot)
+        if style == ArrowStyle::Line {
+            unsafe {
+                if let Ok(geo) = self.factory.CreatePathGeometry()
+                    && let Ok(sink) = geo.Open()
+                {
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: start.x,
+                            y: start.y,
+                        },
+                        D2D1_FIGURE_BEGIN_HOLLOW,
+                    );
+                    if let Some(c) = ctrl {
+                        sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                            point1: D2D_POINT_2F { x: c.x, y: c.y },
+                            point2: D2D_POINT_2F { x: end.x, y: end.y },
+                        });
+                    } else {
+                        sink.AddLine(D2D_POINT_2F { x: end.x, y: end.y });
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    if shadow {
+                        b.SetColor(&D2dColor::rgba(0, 0, 0, 0.36).raw());
+                        rt.DrawGeometry(&geo, b, thickness + 3.0, Some(&self.round_stroke));
+                    }
+                    b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+                    rt.DrawGeometry(&geo, b, thickness.max(2.4), Some(&self.round_stroke));
+                }
+            }
+            return;
+        }
+
+        let eff_ctrl = match ctrl {
+            Some(c) => Some(c),
+            None if style == ArrowStyle::Curved => Some(default_arrow_ctrl(start, end)),
+            None => None,
+        };
+
+        let (tux, tuy, sux, suy) = if let Some(c) = eff_ctrl {
+            let tdx = end.x - c.x;
+            let tdy = end.y - c.y;
+            let tlen = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
+            let sdx = start.x - c.x;
+            let sdy = start.y - c.y;
+            let slen = (sdx * sdx + sdy * sdy).sqrt().max(1.0);
+            (tdx / tlen, tdy / tlen, sdx / slen, sdy / slen)
+        } else {
+            (dx / len, dy / len, -dx / len, -dy / len)
+        };
+        let max_head = if style == ArrowStyle::Double {
+            len * 0.36
+        } else {
+            len * 0.48
+        };
+        let head_len = (thickness * 4.4).max(14.0).min(max_head.max(4.0));
+        let head_w = head_len * 0.56;
+        let stroke_style = if style == ArrowStyle::Dashed {
+            &self.dashed_stroke
+        } else {
+            &self.round_stroke
+        };
+
+        unsafe {
+            let Ok(shaft_geo) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            if let Ok(sink) = shaft_geo.Open() {
+                let shaft_start = if style == ArrowStyle::Double {
+                    PointF::new(
+                        start.x - sux * (head_len * 0.72),
+                        start.y - suy * (head_len * 0.72),
+                    )
+                } else {
+                    start
+                };
+                let shaft_end = PointF::new(
+                    end.x - tux * (head_len * 0.72),
+                    end.y - tuy * (head_len * 0.72),
+                );
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: shaft_start.x,
+                        y: shaft_start.y,
+                    },
+                    D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                if let Some(c) = eff_ctrl {
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: D2D_POINT_2F { x: c.x, y: c.y },
+                        point2: D2D_POINT_2F {
+                            x: shaft_end.x,
+                            y: shaft_end.y,
+                        },
+                    });
+                } else {
+                    sink.AddLine(D2D_POINT_2F {
+                        x: shaft_end.x,
+                        y: shaft_end.y,
+                    });
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+            }
+
+            if shadow {
+                b.SetColor(&D2dColor::rgba(0, 0, 0, 0.36).raw());
+                rt.DrawGeometry(&shaft_geo, b, thickness + 3.2, Some(stroke_style));
+            }
+            b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+            rt.DrawGeometry(&shaft_geo, b, thickness.max(2.4), Some(stroke_style));
+
+            draw_filled_head(end, tux, tuy, head_len, head_w);
+            if style == ArrowStyle::Double {
+                draw_filled_head(start, sux, suy, head_len, head_w);
+            }
+        }
+    }
+
+    /// GPU-accelerated live Shape preview matching all 4 `ShapeStyle` variants (`Rect`, `Ellipse`,
+    /// `DashedRect`, `FilledBox`) pixel-for-pixel with `shot-core`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_live_shape(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        col: Rgba,
+        thickness: f32,
+        style: ShapeStyle,
+        shadow: bool,
+    ) {
+        if w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        let (Some(rt), Some(b)) = (&self.rt, &self.brush) else {
+            return;
+        };
+        let stroke_w = thickness.max(2.2);
+        let stroke_style = if style == ShapeStyle::DashedRect {
+            &self.dashed_stroke
+        } else {
+            &self.round_stroke
+        };
+
+        if style == ShapeStyle::Ellipse {
+            let el = D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: x + w * 0.5,
+                    y: y + h * 0.5,
+                },
+                radiusX: w * 0.5,
+                radiusY: h * 0.5,
+            };
+            unsafe {
+                if shadow {
+                    let sh_el = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: x + w * 0.5,
+                            y: y + h * 0.5 + 2.5,
+                        },
+                        radiusX: w * 0.5,
+                        radiusY: h * 0.5,
+                    };
+                    b.SetColor(&D2dColor::rgba(0, 0, 0, 0.35).raw());
+                    rt.DrawEllipse(&sh_el, b, stroke_w + 3.0, Some(&self.round_stroke));
+                }
+                b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+                rt.DrawEllipse(&el, b, stroke_w, Some(&self.round_stroke));
+            }
+            return;
+        }
+
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            radiusX: rad,
+            radiusY: rad,
+        };
+        unsafe {
+            if style == ShapeStyle::FilledBox {
+                b.SetColor(&D2dColor::from_shot(col, 0.22).raw());
+                rt.FillRoundedRectangle(&rr, b);
+            }
+            if shadow {
+                let sh_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: y + 2.5,
+                        right: x + w,
+                        bottom: y + h + 2.5,
+                    },
+                    radiusX: rad,
+                    radiusY: rad,
+                };
+                b.SetColor(&D2dColor::rgba(0, 0, 0, 0.35).raw());
+                rt.DrawRoundedRectangle(&sh_rr, b, stroke_w + 3.0, Some(stroke_style));
+            }
+            b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+            rt.DrawRoundedRectangle(&rr, b, stroke_w, Some(stroke_style));
+        }
+    }
+
+    /// Crisp vector preview icon for each of the 4 `ShapeStyle` variants inside `(x, y, w, h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_shape_style_glyph(
+        &self,
+        style: ShapeStyle,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        col: D2dColor,
+        scale: f32,
+    ) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let sw = (1.6 * scale).max(1.4);
+        let pad_x = w * 0.22;
+        let pad_y = h * 0.22;
+        let rw = (w - pad_x * 2.0).max(6.0);
+        let rh = (h - pad_y * 2.0).max(6.0);
+        let rx = x + pad_x;
+        let ry = y + pad_y;
+        match style {
+            ShapeStyle::Rect => {
+                self.stroke_rounded_rect(rx, ry, rw, rh, 3.5 * scale, col, sw);
+            }
+            ShapeStyle::Ellipse => {
+                let el = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: rx + rw * 0.5,
+                        y: ry + rh * 0.5,
+                    },
+                    radiusX: rw * 0.5,
+                    radiusY: rh * 0.5,
+                };
+                unsafe { rt.DrawEllipse(&el, b, sw, Some(&self.round_stroke)) };
+            }
+            ShapeStyle::DashedRect => {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rx,
+                        top: ry,
+                        right: rx + rw,
+                        bottom: ry + rh,
+                    },
+                    radiusX: 3.5 * scale,
+                    radiusY: 3.5 * scale,
+                };
+                unsafe { rt.DrawRoundedRectangle(&rr, b, sw, Some(&self.dashed_stroke)) };
+            }
+            ShapeStyle::FilledBox => {
+                self.fill_rounded_rect(
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    3.5 * scale,
+                    D2dColor {
+                        r: col.r,
+                        g: col.g,
+                        b: col.b,
+                        a: col.a * 0.30,
+                    },
+                );
+                self.stroke_rounded_rect(rx, ry, rw, rh, 3.5 * scale, col, sw);
+            }
+        }
+    }
+
+    /// GPU-accelerated live Revision Cloud (`Khoanh mây`) preview matching `shot-core` pixel-for-pixel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_live_cloud(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        arc_len: f32,
+        col: Rgba,
+        thickness: f32,
+        shadow: bool,
+    ) {
+        let (Some(rt), Some(b)) = (&self.rt, &self.brush) else {
+            return;
+        };
+        let (start, segs) = build_cloud_scallops(x, y, w, h, arc_len);
+        if segs.is_empty() {
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: start.x,
+                        y: start.y,
+                    },
+                    D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                for (c1, c2, end) in segs {
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: D2D_POINT_2F { x: c1.x, y: c1.y },
+                        point2: D2D_POINT_2F { x: c2.x, y: c2.y },
+                        point3: D2D_POINT_2F { x: end.x, y: end.y },
+                    });
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+            }
+            if shadow {
+                b.SetColor(&D2dColor::rgba(0, 0, 0, 0.34).raw());
+                rt.DrawGeometry(&geo, b, thickness + 3.0, Some(&self.round_stroke));
+            }
+            b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+            rt.DrawGeometry(&geo, b, thickness.max(2.2), Some(&self.round_stroke));
+        }
+    }
+
+    /// GPU-accelerated live Freehand Revision Cloud (`Khoanh mây tự do`) preview matching `shot-core`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_live_freehand_cloud(
+        &self,
+        pts: &[PointF],
+        arc_len: f32,
+        col: Rgba,
+        thickness: f32,
+        shadow: bool,
+        closed: bool,
+    ) {
+        let (Some(rt), Some(b)) = (&self.rt, &self.brush) else {
+            return;
+        };
+        let (start, segs) = build_freehand_cloud_scallops(pts, arc_len, closed);
+        if segs.is_empty() {
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: start.x,
+                        y: start.y,
+                    },
+                    D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                for (c1, c2, end) in segs {
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: D2D_POINT_2F { x: c1.x, y: c1.y },
+                        point2: D2D_POINT_2F { x: c2.x, y: c2.y },
+                        point3: D2D_POINT_2F { x: end.x, y: end.y },
+                    });
+                }
+                sink.EndFigure(if closed {
+                    D2D1_FIGURE_END_CLOSED
+                } else {
+                    D2D1_FIGURE_END_OPEN
+                });
+                let _ = sink.Close();
+            }
+            if shadow {
+                b.SetColor(&D2dColor::rgba(0, 0, 0, 0.34).raw());
+                rt.DrawGeometry(&geo, b, thickness + 3.0, Some(&self.round_stroke));
+            }
+            b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+            rt.DrawGeometry(&geo, b, thickness.max(2.2), Some(&self.round_stroke));
+        }
+    }
+
+    /// Crisp vector 3x3 Mosaic / Pixelate checkerboard icon for the `Blur [X]` tool.
+    pub fn draw_mosaic_icon(&self, x: f32, y: f32, sz: f32, col: D2dColor, scale: f32) {
+        let pad = sz * 0.23;
+        let inner = (sz - pad * 2.0).max(8.0);
+        let gap = (1.3 * scale).max(1.0);
+        let cell = ((inner - gap * 2.0) / 3.0).max(2.0);
+        let ox = x + pad;
+        let oy = y + pad;
+        let rad = (1.1 * scale).min(cell * 0.3);
+        let dim = D2dColor {
+            r: col.r,
+            g: col.g,
+            b: col.b,
+            a: col.a * 0.28,
+        };
+        for row in 0..3 {
+            for col_i in 0..3 {
+                let cx = ox + col_i as f32 * (cell + gap);
+                let cy = oy + row as f32 * (cell + gap);
+                let c = if (row + col_i) % 2 == 0 { col } else { dim };
+                self.fill_rounded_rect(cx, cy, cell, cell, rad, c);
+            }
+        }
+    }
+
+    /// Crisp vector toolbar glyph for the Revision Cloud (`Khoanh mây [C]`) tool.
+    pub fn draw_cloud_icon(&self, x: f32, y: f32, sz: f32, col: D2dColor, scale: f32) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let cx = x + sz * 0.5;
+        let cy = y + sz * 0.52;
+        let r = sz * 0.28;
+        let sw = (1.6 * scale).max(1.4);
+        unsafe {
+            if let Ok(geo) = self.factory.CreatePathGeometry()
+                && let Ok(sink) = geo.Open()
+            {
+                // Clean 4-puff scalloped cloud icon
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: cx - r * 0.72,
+                        y: cy + r * 0.48,
+                    },
+                    D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                // Left puff
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F {
+                        x: cx - r * 1.32,
+                        y: cy + r * 0.44,
+                    },
+                    point2: D2D_POINT_2F {
+                        x: cx - r * 1.28,
+                        y: cy - r * 0.46,
+                    },
+                    point3: D2D_POINT_2F {
+                        x: cx - r * 0.52,
+                        y: cy - r * 0.42,
+                    },
+                });
+                // Top center puff
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F {
+                        x: cx - r * 0.38,
+                        y: cy - r * 1.12,
+                    },
+                    point2: D2D_POINT_2F {
+                        x: cx + r * 0.52,
+                        y: cy - r * 1.08,
+                    },
+                    point3: D2D_POINT_2F {
+                        x: cx + r * 0.62,
+                        y: cy - r * 0.36,
+                    },
+                });
+                // Right puff
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F {
+                        x: cx + r * 1.32,
+                        y: cy - r * 0.32,
+                    },
+                    point2: D2D_POINT_2F {
+                        x: cx + r * 1.28,
+                        y: cy + r * 0.48,
+                    },
+                    point3: D2D_POINT_2F {
+                        x: cx + r * 0.68,
+                        y: cy + r * 0.48,
+                    },
+                });
+                // Bottom gentle scallop closing back to start
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F {
+                        x: cx + r * 0.32,
+                        y: cy + r * 0.76,
+                    },
+                    point2: D2D_POINT_2F {
+                        x: cx - r * 0.36,
+                        y: cy + r * 0.76,
+                    },
+                    point3: D2D_POINT_2F {
+                        x: cx - r * 0.72,
+                        y: cy + r * 0.48,
+                    },
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+                rt.DrawGeometry(&geo, b, sw, Some(&self.round_stroke));
+            }
+        }
+    }
+
+    /// Draw a crisp miniature visual preview of any of the 6 `ArrowStyle` variants inside `(x, y, w, h)`
+    /// (used in both the Editor contextual Arrow micro-bar and the dedicated Settings window!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_arrow_style_glyph(
+        &self,
+        style: ArrowStyle,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        col: D2dColor,
+        scale: f32,
+    ) {
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let sw = (1.65 * scale).max(1.4);
+        let pad_x = w * 0.22;
+        let pad_y = h * 0.28;
+        let x0 = x + pad_x;
+        let x1 = x + w - pad_x;
+        let y_mid = y + h * 0.5;
+        let y_top = y + pad_y;
+        let y_bot = y + h - pad_y;
+        let ah = (4.2 * scale).min(w * 0.20).min(h * 0.26);
+
+        let draw_tip_right = |tip_x: f32, tip_y: f32| {
+            self.draw_line(
+                PointF::new(tip_x - ah, tip_y - ah * 0.75),
+                PointF::new(tip_x, tip_y),
+                col,
+                sw,
+            );
+            self.draw_line(
+                PointF::new(tip_x - ah, tip_y + ah * 0.75),
+                PointF::new(tip_x, tip_y),
+                col,
+                sw,
+            );
+        };
+        let draw_tip_left = |tip_x: f32, tip_y: f32| {
+            self.draw_line(
+                PointF::new(tip_x + ah, tip_y - ah * 0.75),
+                PointF::new(tip_x, tip_y),
+                col,
+                sw,
+            );
+            self.draw_line(
+                PointF::new(tip_x + ah, tip_y + ah * 0.75),
+                PointF::new(tip_x, tip_y),
+                col,
+                sw,
+            );
+        };
+
+        match style {
+            ArrowStyle::Sleek => {
+                // Diagonal bold sleek arrow
+                self.draw_line(
+                    PointF::new(x0, y_bot),
+                    PointF::new(x1, y_top),
+                    col,
+                    sw * 1.15,
+                );
+                self.draw_line(
+                    PointF::new(x1 - ah * 1.15, y_top),
+                    PointF::new(x1, y_top),
+                    col,
+                    sw * 1.15,
+                );
+                self.draw_line(
+                    PointF::new(x1, y_top + ah * 1.15),
+                    PointF::new(x1, y_top),
+                    col,
+                    sw * 1.15,
+                );
+            }
+            ArrowStyle::Curved => unsafe {
+                if let Ok(geo) = self.factory.CreatePathGeometry()
+                    && let Ok(sink) = geo.Open()
+                {
+                    sink.BeginFigure(D2D_POINT_2F { x: x0, y: y_bot }, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: D2D_POINT_2F {
+                            x: x0 + (x1 - x0) * 0.15,
+                            y: y_top - ah * 0.35,
+                        },
+                        point2: D2D_POINT_2F { x: x1, y: y_top },
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    rt.DrawGeometry(&geo, b, sw, Some(&self.round_stroke));
+                }
+                draw_tip_right(x1, y_top);
+            },
+            ArrowStyle::Line => {
+                // Clean diagonal line with zero arrowhead
+                self.draw_line(PointF::new(x0, y_bot), PointF::new(x1, y_top), col, sw);
+            }
+            ArrowStyle::Double => {
+                self.draw_line(PointF::new(x0, y_mid), PointF::new(x1, y_mid), col, sw);
+                draw_tip_right(x1, y_mid);
+                draw_tip_left(x0, y_mid);
+            }
+            ArrowStyle::Dashed => unsafe {
+                if let Ok(geo) = self.factory.CreatePathGeometry()
+                    && let Ok(sink) = geo.Open()
+                {
+                    sink.BeginFigure(D2D_POINT_2F { x: x0, y: y_mid }, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(D2D_POINT_2F {
+                        x: x1 - ah * 0.4,
+                        y: y_mid,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    rt.DrawGeometry(&geo, b, sw, Some(&self.dashed_stroke));
+                }
+                draw_tip_right(x1, y_mid);
+            },
+            ArrowStyle::Elbow => {
+                let cx = x0 + (x1 - x0) * 0.52;
+                self.draw_line(PointF::new(x0, y_top), PointF::new(cx, y_top), col, sw);
+                self.draw_line(PointF::new(cx, y_top), PointF::new(cx, y_bot), col, sw);
+                self.draw_line(PointF::new(cx, y_bot), PointF::new(x1, y_bot), col, sw);
+                draw_tip_right(x1, y_bot);
+            }
+        }
+    }
+
+    pub fn draw_live_pen(&self, pts: &[PointF], col: Rgba, thickness: f32) {
+        if pts.len() < 2 {
+            return;
+        }
+        let (Some(rt), Some(b)) = (&self.rt, &self.brush) else {
+            return;
+        };
+        unsafe {
+            let Ok(geo) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: pts[0].x,
+                        y: pts[0].y,
+                    },
+                    D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                for p in &pts[1..] {
+                    sink.AddLine(D2D_POINT_2F { x: p.x, y: p.y });
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+            }
+            b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+            rt.DrawGeometry(&geo, b, thickness.max(2.4), Some(&self.round_stroke));
+        }
+    }
+
+    fn get_format(
+        &mut self,
+        size_px: f32,
+        weight: u16,
+        align: TextAlign,
+        is_icon: bool,
+    ) -> Option<IDWriteTextFormat> {
+        let key = ((size_px * 10.0).round() as u32, weight, align, is_icon);
+        if let Some(fmt) = self.formats.get(&key) {
+            return Some(fmt.clone());
+        }
+        let family = if is_icon {
+            HSTRING::from("Segoe Fluent Icons")
+        } else {
+            HSTRING::from("Segoe UI Variable Text")
+        };
+        let locale = HSTRING::from("en-US");
+        unsafe {
+            let fmt = self
+                .dwrite
+                .CreateTextFormat(
+                    &family,
+                    None,
+                    DWRITE_FONT_WEIGHT(weight as i32),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size_px.max(8.0),
+                    &locale,
+                )
+                .ok()?;
+            let ta: DWRITE_TEXT_ALIGNMENT = match align {
+                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            };
+            let _ = fmt.SetTextAlignment(ta);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            self.formats.insert(key, fmt.clone());
+            Some(fmt)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size_px: f32,
+        weight: u16,
+        align: TextAlign,
+        col: D2dColor,
+    ) {
+        let Some(fmt) = self.get_format(size_px, weight, align, false) else {
+            return;
+        };
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let rect = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        unsafe {
+            rt.DrawText(
+                &wide,
+                &fmt,
+                &rect,
+                b,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// Draw a crisp native Windows 11 `Segoe Fluent Icons` glyph centered in `(x, y, w, h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_fluent_icon(
+        &mut self,
+        glyph: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size_px: f32,
+        col: D2dColor,
+    ) {
+        let Some(fmt) = self.get_format(size_px, 400, TextAlign::Center, true) else {
+            return;
+        };
+        let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
+            return;
+        };
+        let wide: Vec<u16> = glyph.encode_utf16().collect();
+        let rect = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        unsafe {
+            rt.DrawText(
+                &wide,
+                &fmt,
+                &rect,
+                b,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shot_core::ImageBuf;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW, WS_POPUP,
+    };
+
+    #[test]
+    fn d2d_create_resize_upload_and_render_never_crashes() {
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let cls: Vec<u16> = "DahodoShotD2dTestCls\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(DefWindowProcW),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: cls.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                cls.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                640,
+                480,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+
+            let mut d2d = D2dRenderer::new().expect("d2d init");
+            let img = ImageBuf::new_solid(400, 300, Rgba::new(20, 24, 32, 255));
+
+            for (w, h) in [(640, 480), (1280, 720), (3840, 2400), (800, 600)] {
+                d2d.ensure_target(hwnd, w, h).expect("ensure_target");
+                d2d.upload_canvas(&img);
+                d2d.begin_frame();
+                d2d.draw_canvas_bitmap(20.0, 20.0, 400.0, 300.0);
+                d2d.draw_glass_surface(10.0, 10.0, 200.0, 44.0, 22.0, 1.0);
+                d2d.draw_grouped_card(10.0, 64.0, 200.0, 120.0, 14.0, 1.0);
+                d2d.draw_mini_viewfinder_logo(14.0, 14.0, 22.0, Rgba::LIME);
+                d2d.draw_cloud_icon(50.0, 14.0, 28.0, D2dColor::rgba(255, 255, 255, 1.0), 1.0);
+                d2d.draw_mosaic_icon(82.0, 14.0, 28.0, D2dColor::rgba(255, 255, 255, 1.0), 1.0);
+                d2d.draw_live_cloud(60.0, 80.0, 180.0, 90.0, 32.0, Rgba::CORAL, 3.5, true);
+                d2d.push_clip(0.0, 0.0, w as f32, h as f32);
+                d2d.draw_live_freehand_cloud(
+                    &[
+                        PointF::new(50.0, 50.0),
+                        PointF::new(150.0, 60.0),
+                        PointF::new(140.0, 140.0),
+                        PointF::new(40.0, 120.0),
+                    ],
+                    30.0,
+                    Rgba::LIME,
+                    3.2,
+                    true,
+                    true,
+                );
+                d2d.pop_clip();
+                for (i, style) in ArrowStyle::ALL.iter().enumerate() {
+                    let y = 100.0 + i as f32 * 28.0;
+                    d2d.draw_live_arrow(
+                        PointF::new(40.0, y),
+                        PointF::new(220.0, y + 18.0),
+                        None,
+                        Rgba::LIME,
+                        4.0,
+                        *style,
+                        true,
+                    );
+                    d2d.draw_arrow_style_glyph(
+                        *style,
+                        240.0,
+                        y,
+                        32.0,
+                        22.0,
+                        D2dColor::rgba(255, 255, 255, 1.0),
+                        1.0,
+                    );
+                }
+                for (i, shape) in ShapeStyle::ALL.iter().enumerate() {
+                    let y = 100.0 + i as f32 * 40.0;
+                    d2d.draw_live_shape(300.0, y, 80.0, 30.0, 8.0, Rgba::CORAL, 3.0, *shape, true);
+                    d2d.draw_shape_style_glyph(
+                        *shape,
+                        400.0,
+                        y,
+                        28.0,
+                        24.0,
+                        D2dColor::rgba(255, 255, 255, 1.0),
+                        1.0,
+                    );
+                }
+                d2d.draw_handle(120.0, 120.0, 1.0, Some(Rgba::LIME), true);
+                d2d.draw_handle(150.0, 120.0, 1.0, None, false);
+                d2d.draw_text(
+                    "Test",
+                    10.0,
+                    10.0,
+                    100.0,
+                    30.0,
+                    13.0,
+                    600,
+                    TextAlign::Center,
+                    D2dColor::rgba(255, 255, 255, 1.0),
+                );
+                d2d.end_frame();
+            }
+
+            DestroyWindow(hwnd);
+        }
+    }
+}

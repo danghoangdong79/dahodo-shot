@@ -1,0 +1,368 @@
+//! Zero-dependency persistent user preferences stored at `%APPDATA%\DahodoShot\settings.ini`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::i18n::Language;
+use crate::model::{
+    AccentColor, ArrowStyle, BackdropPreset, CloudArcSize, CloudMode, Rgba, ShapeStyle, StrokeSize,
+    TextNoteStyle,
+};
+
+/// Default secondary global capture hotkey: `Alt + Shift + S`.
+pub const DEFAULT_HOTKEY_MODS: u32 = 0x0001 | 0x0004; // MOD_ALT | MOD_SHIFT
+pub const DEFAULT_HOTKEY_VK: u32 = 0x53; // 'S'
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppSettings {
+    pub language: Language,
+    pub accent: AccentColor,
+    pub palette: [Rgba; 7],
+    pub stroke_size: StrokeSize,
+    pub arrow_style: ArrowStyle,
+    pub shape_style: ShapeStyle,
+    pub text_style: TextNoteStyle,
+    pub cloud_mode: CloudMode,
+    pub cloud_arc: CloudArcSize,
+    pub default_frame: BackdropPreset,
+    pub frame_enabled: bool,
+    pub corner_radius: f32,
+    pub annotation_shadow: bool,
+    pub use_prtsc: bool,
+    pub hotkey_mods: u32,
+    pub hotkey_vk: u32,
+    pub auto_save_on_copy: bool,
+    pub save_dir: String,
+    pub auto_clean_days: u32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            language: Language::En,
+            accent: AccentColor::Mint,
+            palette: Rgba::PALETTE,
+            stroke_size: StrokeSize::Medium,
+            arrow_style: ArrowStyle::Sleek,
+            shape_style: ShapeStyle::Rect,
+            text_style: TextNoteStyle::Glass,
+            cloud_mode: CloudMode::Freehand,
+            cloud_arc: CloudArcSize::Medium,
+            default_frame: BackdropPreset::QuietGraphite,
+            frame_enabled: false,
+            corner_radius: 16.0,
+            annotation_shadow: true,
+            use_prtsc: true,
+            hotkey_mods: DEFAULT_HOTKEY_MODS,
+            hotkey_vk: DEFAULT_HOTKEY_VK,
+            auto_save_on_copy: false,
+            save_dir: String::new(),
+            auto_clean_days: 0,
+        }
+    }
+}
+
+/// Format Win32 hotkey modifier flags (`MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8`) + VK
+/// into a crisp human label such as `"Alt + Shift + S"` or `"Ctrl + Shift + A"`.
+pub fn format_hotkey(mods: u32, vk: u32) -> String {
+    if vk == 0 {
+        return "None".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if (mods & 0x0002) != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if (mods & 0x0001) != 0 {
+        parts.push("Alt".to_string());
+    }
+    if (mods & 0x0004) != 0 {
+        parts.push("Shift".to_string());
+    }
+    if (mods & 0x0008) != 0 {
+        parts.push("Win".to_string());
+    }
+    let key_name = match vk {
+        0x30..=0x39 | 0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x2C => "PrtSc".to_string(),
+        0x2D => "Ins".to_string(),
+        0x2E => "Del".to_string(),
+        0x24 => "Home".to_string(),
+        0x23 => "End".to_string(),
+        0x20 => "Space".to_string(),
+        0xC0 => "`".to_string(),
+        _ => format!("Key({vk:#X})"),
+    };
+    parts.push(key_name);
+    parts.join(" + ")
+}
+
+impl AppSettings {
+    pub fn default_path() -> PathBuf {
+        if let Ok(custom) = std::env::var("DAHODO_SHOT_CONFIG")
+            && !custom.trim().is_empty()
+        {
+            return PathBuf::from(custom);
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            PathBuf::from(appdata)
+                .join("DahodoShot")
+                .join("settings.ini")
+        } else {
+            PathBuf::from("dahodo-shot-settings.ini")
+        }
+    }
+
+    pub fn resolved_save_dir(&self) -> PathBuf {
+        let trimmed = self.save_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            PathBuf::from(home).join("Pictures").join("DahodoShot")
+        } else {
+            PathBuf::from("DahodoShot")
+        }
+    }
+
+    pub fn display_save_dir(&self) -> String {
+        let p = self.resolved_save_dir();
+        let s = p.to_string_lossy().to_string();
+        if let Ok(home) = std::env::var("USERPROFILE")
+            && let Some(rest) = s.strip_prefix(&home)
+        {
+            return format!("~{rest}");
+        }
+        s
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::default_path())
+    }
+
+    pub fn save(&self) {
+        let _ = self.save_to(&Self::default_path());
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let mut s = Self::default();
+        let Ok(raw) = fs::read_to_string(path) else {
+            return s;
+        };
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "language" => s.language = Language::from_code(val),
+                "accent_color" => s.accent = AccentColor::from_code(val),
+                "palette" => {
+                    for (i, part) in val.split(',').take(7).enumerate() {
+                        if let Some(col) = Rgba::from_hex(part) {
+                            s.palette[i] = col;
+                        }
+                    }
+                }
+                "stroke_size" => {
+                    s.stroke_size = match val {
+                        "thin" => StrokeSize::Thin,
+                        "bold" => StrokeSize::Bold,
+                        _ => StrokeSize::Medium,
+                    };
+                }
+                "arrow_style" => {
+                    s.arrow_style = match val {
+                        "curved" => ArrowStyle::Curved,
+                        "line" | "classic" => ArrowStyle::Line,
+                        "double" => ArrowStyle::Double,
+                        "dashed" => ArrowStyle::Dashed,
+                        "elbow" => ArrowStyle::Elbow,
+                        _ => ArrowStyle::Sleek,
+                    };
+                }
+                "shape_style" => {
+                    s.shape_style = match val {
+                        "ellipse" => ShapeStyle::Ellipse,
+                        "dashed" => ShapeStyle::DashedRect,
+                        "filled" => ShapeStyle::FilledBox,
+                        _ => ShapeStyle::Rect,
+                    };
+                }
+                "text_style" => {
+                    s.text_style = match val {
+                        "plain" => TextNoteStyle::Plain,
+                        "solid" => TextNoteStyle::Solid,
+                        _ => TextNoteStyle::Glass,
+                    };
+                }
+                "cloud_mode" => {
+                    s.cloud_mode = match val {
+                        "box" => CloudMode::Box,
+                        _ => CloudMode::Freehand,
+                    };
+                }
+                "cloud_arc" => {
+                    s.cloud_arc = match val {
+                        "small" => CloudArcSize::Small,
+                        "large" => CloudArcSize::Large,
+                        _ => CloudArcSize::Medium,
+                    };
+                }
+                "default_frame" => {
+                    s.default_frame = match val {
+                        "slate" => BackdropPreset::MidnightSlate,
+                        "frost" => BackdropPreset::ArcticFrost,
+                        "none" | "raw" => {
+                            s.frame_enabled = false;
+                            BackdropPreset::QuietGraphite
+                        }
+                        _ => BackdropPreset::QuietGraphite,
+                    };
+                }
+                "frame_enabled" => s.frame_enabled = val != "false" && val != "0",
+                "corner_radius" => {
+                    if let Ok(r) = val.parse::<f32>() {
+                        s.corner_radius = r.clamp(0.0, 28.0);
+                    }
+                }
+                "annotation_shadow" => s.annotation_shadow = val != "false" && val != "0",
+                "use_prtsc" => s.use_prtsc = val != "false" && val != "0",
+                "hotkey_mods" => {
+                    if let Ok(m) = val.parse::<u32>() {
+                        s.hotkey_mods = m & 0x000F;
+                    }
+                }
+                "hotkey_vk" => {
+                    if let Ok(vk) = val.parse::<u32>() {
+                        s.hotkey_vk = vk;
+                    }
+                }
+                "auto_save_on_copy" => s.auto_save_on_copy = val == "true" || val == "1",
+                "save_dir" => s.save_dir = val.to_string(),
+                "auto_clean_days" => {
+                    if let Ok(d) = val.parse::<u32>() {
+                        s.auto_clean_days = match d {
+                            7 => 7,
+                            30 => 30,
+                            _ => 0,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let stroke = match self.stroke_size {
+            StrokeSize::Thin => "thin",
+            StrokeSize::Medium => "medium",
+            StrokeSize::Bold => "bold",
+        };
+        let arrow = match self.arrow_style {
+            ArrowStyle::Sleek => "sleek",
+            ArrowStyle::Curved => "curved",
+            ArrowStyle::Line => "line",
+            ArrowStyle::Double => "double",
+            ArrowStyle::Dashed => "dashed",
+            ArrowStyle::Elbow => "elbow",
+        };
+        let shape = match self.shape_style {
+            ShapeStyle::Rect => "rect",
+            ShapeStyle::Ellipse => "ellipse",
+            ShapeStyle::DashedRect => "dashed",
+            ShapeStyle::FilledBox => "filled",
+        };
+        let text = match self.text_style {
+            TextNoteStyle::Glass => "glass",
+            TextNoteStyle::Plain => "plain",
+            TextNoteStyle::Solid => "solid",
+        };
+        let cloud_mode = match self.cloud_mode {
+            CloudMode::Box => "box",
+            CloudMode::Freehand => "freehand",
+        };
+        let cloud = match self.cloud_arc {
+            CloudArcSize::Small => "small",
+            CloudArcSize::Medium => "medium",
+            CloudArcSize::Large => "large",
+        };
+        let frame = match self.default_frame {
+            BackdropPreset::MidnightSlate => "slate",
+            BackdropPreset::ArcticFrost => "frost",
+            _ => "graphite",
+        };
+        let palette_csv = self
+            .palette
+            .iter()
+            .map(|c| c.to_hex())
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = format!(
+            "language={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\nhotkey_mods={}\nhotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
+            self.language.code(),
+            self.accent.code(),
+            self.frame_enabled,
+            self.corner_radius as u32,
+            self.annotation_shadow,
+            self.use_prtsc,
+            self.hotkey_mods,
+            self.hotkey_vk,
+            self.auto_save_on_copy,
+            self.save_dir.trim(),
+            self.auto_clean_days,
+        );
+        fs::write(path, body).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_persists_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("dahodo-shot-cfg-{}.ini", std::process::id()));
+        let mut custom_pal = Rgba::PALETTE;
+        custom_pal[2] = Rgba::new(12, 180, 145, 255);
+        custom_pal[6] = Rgba::new(10, 12, 16, 255);
+        let orig = AppSettings {
+            language: Language::Vi,
+            accent: AccentColor::Sky,
+            palette: custom_pal,
+            stroke_size: StrokeSize::Bold,
+            arrow_style: ArrowStyle::Elbow,
+            shape_style: ShapeStyle::Ellipse,
+            text_style: TextNoteStyle::Plain,
+            cloud_mode: CloudMode::Box,
+            cloud_arc: CloudArcSize::Large,
+            default_frame: BackdropPreset::MidnightSlate,
+            frame_enabled: true,
+            corner_radius: 24.0,
+            annotation_shadow: false,
+            use_prtsc: false,
+            hotkey_mods: 0x0002 | 0x0004,
+            hotkey_vk: 0x41,
+            auto_save_on_copy: true,
+            save_dir: "C:\\Temp\\Shots".to_string(),
+            auto_clean_days: 7,
+        };
+        orig.save_to(&tmp).unwrap();
+        let loaded = AppSettings::load_from(&tmp);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(orig, loaded);
+        assert_eq!(
+            format_hotkey(loaded.hotkey_mods, loaded.hotkey_vk),
+            "Ctrl + Shift + A"
+        );
+        for lang in Language::ALL {
+            assert!(!lang.strings().dock_copy.is_empty());
+        }
+    }
+}

@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shot-core",
+    "crates/shot-win",
+]
+
+[workspace.package]
+version = "0.8.3"
+edition = "2024"
+license = "MIT"
+authors = ["Dong.DH"]
+repository = "https://github.com/danghoangdong79/dahodo-shot"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+panic = "unwind"
+strip = true
+
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 1
+strip = false
+incremental = true
