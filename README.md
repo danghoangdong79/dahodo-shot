@@ -58,11 +58,11 @@ Most Windows screenshot tools are either heavy `.NET`/Electron apps, cluttered w
   - **`Shift+X` Auto-Redact:** Uses Windows' built-in offline `Windows.Media.Ocr` + a pure-Rust secret/PII classifier to pixelate API keys (`sk-`, `gho_`, AWS, JWT), emails, IPv4 addresses, and phone numbers in under 1 second.
   - **`O` Offline OCR:** Copies recognized text straight to clipboard — zero network requests, zero bundled AI models.
 - **Always-On-Top Floating Pin (`P`):** Turn any capture into a sticky frameless reference window (scroll to zoom `20%–220%`, `Ctrl+Scroll` for opacity, `Ctrl+C` to copy, right-click or `Esc` to close).
-- **2-Column Smooth Settings (`⚙` or Tray → Settings):**
+- **2-Column Acrylic Settings (`⚙` or Tray → Settings):**
   - 4 instant languages (`English`, `Tiếng Việt`, `中文`, `日本語`), 6 theme accent colors (`Mint`, `Lime`, `Sky`, `Amber`, `Coral`, `Ivory`), live click-to-record global shortcut, `Start with Windows` toggle, custom save folder, and safe Recycle Bin auto-clean (`Off / 7d / 30d`).
 
 <p align="center">
-  <img src="docs/images/settings.png" alt="Dahodo Shot 2-Column Smooth Acrylic Settings" width="84%" />
+  <img src="docs/images/settings.png" alt="Dahodo Shot 2-Column Acrylic Settings" width="84%" />
 </p>
 
 ---
