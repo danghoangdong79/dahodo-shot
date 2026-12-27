@@ -1,30 +1,41 @@
-//! Lightweight system tray host + live-reconfigurable global hotkeys + quiet Recycle-Bin cleanup.
+//! Lightweight system tray host + Smooth Live Acrylic Direct2D context menu + live hotkeys.
 //! Sleeps in `GetMessageW` (0% idle CPU).
 
+use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use shot_core::{AppSettings, format_hotkey};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, InvalidateRect, UpdateWindow, ValidateRect,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_SNAPSHOT,
+    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_ESCAPE, VK_SNAPSHOT,
 };
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IsWindow, MF_SEPARATOR, MF_STRING,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, HTCLIENT, IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::d2d::{
+    D2dColor, D2dRenderer, TextAlign, enable_win11_glass_backdrop, set_window_cloaked,
+};
 use crate::icon::{load_app_icon, wide};
 use crate::run_capture_flow;
 use crate::settings_win::open_settings_window;
@@ -40,6 +51,7 @@ const ID_FOLDER: usize = 1002;
 const ID_QUIT: usize = 1003;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Notify the running System Tray host to reload global hotkeys & tooltip live after Settings change.
 pub fn notify_tray_settings_changed() {
@@ -215,39 +227,10 @@ unsafe extern "system" fn tray_wndproc(
                 if ev == WM_LBUTTONUP {
                     run_capture_flow();
                 } else if ev == WM_RBUTTONUP {
-                    let settings = AppSettings::load();
-                    let tr = settings.language.strings();
-                    let custom = format_hotkey(settings.hotkey_mods, settings.hotkey_vk);
-                    let cap_label = if settings.use_prtsc {
-                        format!("{} (PrtSc / {custom})", tr.tray_capture)
-                    } else {
-                        format!("{} ({custom})", tr.tray_capture)
-                    };
-
-                    let menu = CreatePopupMenu();
-                    AppendMenuW(menu, MF_STRING, ID_CAPTURE, wide(&cap_label).as_ptr());
-                    AppendMenuW(
-                        menu,
-                        MF_STRING,
-                        ID_SETTINGS,
-                        wide(tr.tray_settings).as_ptr(),
-                    );
-                    AppendMenuW(menu, MF_STRING, ID_FOLDER, wide(tr.tray_folder).as_ptr());
-                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                    AppendMenuW(menu, MF_STRING, ID_QUIT, wide(tr.tray_quit).as_ptr());
                     let mut pt: POINT = std::mem::zeroed();
                     GetCursorPos(&mut pt);
-                    SetForegroundWindow(hwnd);
-                    TrackPopupMenu(
-                        menu,
-                        TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                        pt.x,
-                        pt.y,
-                        0,
-                        hwnd,
-                        std::ptr::null(),
-                    );
-                    DestroyMenu(menu);
+                    let owner = hwnd as isize;
+                    std::thread::spawn(move || show_smooth_tray_menu(owner, pt));
                 }
                 0
             }
@@ -276,6 +259,344 @@ unsafe extern "system" fn tray_wndproc(
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+// ============================================================================
+// Native Smooth Smoked-Obsidian Live Acrylic Tray Context Menu (zero Win95 white popup!)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct MenuHit {
+    y: f32,
+    h: f32,
+    cmd: usize,
+}
+
+struct TrayMenuState {
+    d2d: D2dRenderer,
+    settings: AppSettings,
+    hits: Vec<MenuHit>,
+    hover_idx: Option<usize>,
+    chosen_cmd: Option<usize>,
+    scale: f32,
+    closed: bool,
+}
+
+impl TrayMenuState {
+    fn render(&mut self, hwnd: HWND, cw: i32, ch: i32) {
+        let s = self.scale;
+        if self.d2d.ensure_target(hwnd, cw as u32, ch as u32).is_err() {
+            return;
+        }
+        self.hits.clear();
+        let w = cw as f32;
+        let pad = 6.0 * s;
+        let row_h = 34.0 * s;
+        let gap = 2.0 * s;
+        let rad = 8.0 * s;
+        let accent = self.settings.accent.rgba();
+        let tr = self.settings.language.strings();
+        let key_hint = if self.settings.use_prtsc {
+            "PrtSc".to_string()
+        } else {
+            format_hotkey(self.settings.hotkey_mods, self.settings.hotkey_vk)
+        };
+
+        self.d2d.begin_frame();
+
+        let mut y = pad;
+        let rows: [(&str, &str, &str, usize, bool, bool); 4] = [
+            (
+                "\u{F407}",
+                tr.tray_capture,
+                &key_hint,
+                ID_CAPTURE,
+                true,
+                false,
+            ),
+            ("\u{E713}", tr.tray_settings, "", ID_SETTINGS, false, false),
+            ("\u{E8B7}", tr.tray_folder, "", ID_FOLDER, false, false),
+            ("\u{E7E8}", tr.tray_quit, "", ID_QUIT, false, true),
+        ];
+
+        for (i, (glyph, label, hint, cmd, is_primary, is_quit)) in rows.into_iter().enumerate() {
+            if i == 3 {
+                // Hairline separator above Quit
+                y += 3.0 * s;
+                self.d2d.fill_rounded_rect(
+                    pad + 6.0 * s,
+                    y,
+                    w - (pad + 6.0 * s) * 2.0,
+                    1.0,
+                    0.5,
+                    D2dColor::rgba(255, 255, 255, 0.11),
+                );
+                y += 5.0 * s;
+            }
+            let idx = self.hits.len();
+            let hov = self.hover_idx == Some(idx);
+            self.hits.push(MenuHit { y, h: row_h, cmd });
+
+            if hov {
+                let bg = if is_quit {
+                    D2dColor::rgba(235, 68, 56, 0.20)
+                } else {
+                    D2dColor::rgba(255, 255, 255, 0.10)
+                };
+                self.d2d
+                    .fill_rounded_rect(pad, y, w - pad * 2.0, row_h, rad, bg);
+            }
+
+            let icon_col = if is_quit {
+                if hov {
+                    D2dColor::rgba(255, 118, 108, 1.0)
+                } else {
+                    D2dColor::rgba(218, 148, 144, 0.86)
+                }
+            } else if is_primary {
+                D2dColor::from_shot(accent, 1.0)
+            } else {
+                D2dColor::rgba(214, 220, 230, 0.88)
+            };
+
+            self.d2d
+                .draw_fluent_icon(glyph, pad + 8.0 * s, y, 20.0 * s, row_h, 13.5 * s, icon_col);
+
+            let text_col = if is_quit && hov {
+                D2dColor::rgba(255, 132, 122, 1.0)
+            } else {
+                D2dColor::rgba(244, 246, 250, if hov { 1.0 } else { 0.92 })
+            };
+            let hint_w = if hint.is_empty() { 0.0 } else { 62.0 * s };
+            self.d2d.draw_text(
+                label,
+                pad + 34.0 * s,
+                y,
+                w - pad * 2.0 - 40.0 * s - hint_w,
+                row_h,
+                12.6 * s,
+                if is_primary { 500 } else { 400 },
+                TextAlign::Left,
+                text_col,
+            );
+
+            if !hint.is_empty() {
+                self.d2d.draw_text(
+                    hint,
+                    w - pad - hint_w - 6.0 * s,
+                    y,
+                    hint_w,
+                    row_h,
+                    10.8 * s,
+                    500,
+                    TextAlign::Right,
+                    D2dColor::rgba(164, 174, 190, 0.72),
+                );
+            }
+            y += row_h + gap;
+        }
+
+        self.d2d.end_frame();
+    }
+}
+
+fn show_smooth_tray_menu(owner_raw: isize, cursor: POINT) {
+    if MENU_OPEN
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    struct MenuGuard;
+    impl Drop for MenuGuard {
+        fn drop(&mut self) {
+            MENU_OPEN.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = MenuGuard;
+
+    let Ok(d2d) = D2dRenderer::new() else {
+        return;
+    };
+    let mut state = Box::new(TrayMenuState {
+        d2d,
+        settings: AppSettings::load(),
+        hits: Vec::new(),
+        hover_idx: None,
+        chosen_cmd: None,
+        scale: 1.0,
+        closed: false,
+    });
+
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let cls = wide("DahodoShotSmoothTrayMenuV1");
+        let dark_br = CreateSolidBrush(0x0010_0E0C);
+
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(tray_menu_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: dark_br,
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: cls.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let sys_scale = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 3.0);
+        let mw = (242.0 * sys_scale).round() as i32;
+        let mh = (162.0 * sys_scale).round() as i32;
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let margin = (8.0 * sys_scale).round() as i32;
+
+        // Open cleanly above cursor (or flip smoothly if near screen edge)
+        let mut wx = cursor.x;
+        if wx + mw > sw - margin {
+            wx = (cursor.x - mw).max(margin);
+        }
+        let mut wy = cursor.y - mh - (6.0 * sys_scale).round() as i32;
+        if wy < margin {
+            wy = (cursor.y + (6.0 * sys_scale).round() as i32).min((sh - mh - margin).max(margin));
+        }
+
+        let ptr = &mut *state as *mut TrayMenuState;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cls.as_ptr(),
+            wide("Dahodo Shot Menu").as_ptr(),
+            WS_POPUP,
+            wx,
+            wy,
+            mw,
+            mh,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            ptr as *const c_void,
+        );
+        if hwnd.is_null() {
+            DeleteObject(dark_br);
+            return;
+        }
+
+        // Zero-white-flash Acrylic reveal
+        set_window_cloaked(hwnd, true);
+        enable_win11_glass_backdrop(hwnd);
+        let dpi = GetDpiForWindow(hwnd);
+        state.scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+        state.render(hwnd, mw, mh);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        set_window_cloaked(hwnd, false);
+        SetForegroundWindow(hwnd);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while !state.closed && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
+        DeleteObject(dark_br);
+
+        if let Some(cmd) = state.chosen_cmd {
+            let owner = owner_raw as HWND;
+            if !owner.is_null() && IsWindow(owner) != 0 {
+                let _ = PostMessageW(owner, WM_COMMAND, cmd, 0);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn tray_menu_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCCREATE {
+            let cs = &*(lparam as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        if msg == WM_NCCALCSIZE && wparam != 0 {
+            return 0;
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayMenuState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_ACTIVATE => {
+                if (wparam & 0xFFFF) == 0 {
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_KEYDOWN => {
+                if wparam as u32 == VK_ESCAPE as u32 {
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_SETCURSOR => {
+                if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                    let cur = if st.hover_idx.is_some() {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    };
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEMOVE => {
+                let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                let next = st.hits.iter().position(|h| my >= h.y && my <= h.y + h.h);
+                if next != st.hover_idx {
+                    st.hover_idx = next;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                if let Some(hit) = st.hits.iter().find(|h| my >= h.y && my <= h.y + h.h) {
+                    st.chosen_cmd = Some(hit.cmd);
+                }
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_PAINT => {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let cw = (rc.right - rc.left).max(1);
+                let ch = (rc.bottom - rc.top).max(1);
+                let dpi = GetDpiForWindow(hwnd);
+                st.scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+                st.render(hwnd, cw, ch);
+                ValidateRect(hwnd, std::ptr::null());
+                0
+            }
+            WM_NCDESTROY => {
+                st.closed = true;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
