@@ -46,7 +46,7 @@ use crate::d2d::{
     D2dColor, D2dRenderer, TextAlign, enable_win11_glass_backdrop, set_window_cloaked,
 };
 use crate::icon::{load_app_icon, render_text_pill_rgba, wide};
-use crate::ocr::{extract_text_native, scan_sensitive};
+use crate::ocr::{extract_text_native, scan_column, scan_sensitive};
 use crate::overlay::HeldOverlay;
 use crate::settings_win::{
     WM_APP_SETTINGS_CHANGED, open_settings_window, open_settings_window_topmost,
@@ -66,6 +66,8 @@ enum ExportKind {
 
 struct RedactDone {
     scanned: ImageBuf,
+    /// Set when one column was asked for, at this point.
+    column: Option<(i32, i32)>,
     res: Result<Vec<(SensitiveKind, RectI)>, String>,
 }
 
@@ -3772,13 +3774,22 @@ impl EditorState {
         // Region resized or cropped meanwhile: these coordinates are stale, scan again.
         if done.scanned.width != self.doc.source.width || done.scanned.data != self.doc.source.data
         {
-            self.do_auto_redact_async(hwnd);
+            if done.column.is_some() {
+                // The point is stale too, so the user has to click again.
+                self.pending_export = None;
+                self.request_repaint(hwnd);
+            } else {
+                self.do_auto_redact_async(hwnd);
+            }
             return;
         }
         // Only export when something was masked; otherwise let the user look first.
         let export = self.pending_export.take();
         let tr = self.settings.language.strings();
         match done.res {
+            Ok(hits) if hits.is_empty() && done.column.is_some() => {
+                self.set_status(hwnd, tr.status_column_none)
+            }
             Ok(hits) if hits.is_empty() => self.set_status(hwnd, tr.status_redact_none),
             Ok(hits) => {
                 let n = hits.len();
@@ -3788,7 +3799,11 @@ impl EditorState {
                 });
                 self.doc.push_batch(masks.collect());
                 self.invalidate_doc();
-                self.set_status(hwnd, format!("Mosaic: {n}"));
+                let msg = match done.column {
+                    Some(_) => tr.status_column_done.replace("{n}", &n.to_string()),
+                    None => format!("Mosaic: {n}"),
+                };
+                self.set_status(hwnd, msg);
                 if let Some(kind) = export {
                     self.run_export(hwnd, kind);
                 }
@@ -3798,10 +3813,19 @@ impl EditorState {
     }
 
     fn do_auto_redact_async(&mut self, hwnd: HWND) {
+        self.start_redact(hwnd, None);
+    }
+
+    /// `column` masks the column of figures at that point, otherwise the whole picture is scanned.
+    fn start_redact(&mut self, hwnd: HWND, column: Option<(i32, i32)>) {
         if self.busy_task.is_some() {
             return;
         }
-        self.busy_task = Some(self.settings.language.strings().status_redact_running);
+        let tr = self.settings.language.strings();
+        self.busy_task = Some(match column {
+            Some(_) => tr.status_column_running,
+            None => tr.status_redact_running,
+        });
         self.redact_running = true;
         self.status_msg = None;
         self.request_repaint(hwnd);
@@ -3809,8 +3833,16 @@ impl EditorState {
         let img = self.doc.source.clone();
         let hwnd_raw = hwnd as isize;
         std::thread::spawn(move || {
-            let res = scan_sensitive(&img);
-            let boxed = Box::into_raw(Box::new(RedactDone { scanned: img, res }));
+            let res = match column {
+                Some(at) => scan_column(&img, at),
+                None => scan_sensitive(&img),
+            };
+            let done = RedactDone {
+                scanned: img,
+                column,
+                res,
+            };
+            let boxed = Box::into_raw(Box::new(done));
             let ok =
                 unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_REDACT_DONE, 0, boxed as LPARAM) };
             if ok == 0 {
@@ -5011,6 +5043,11 @@ unsafe extern "system" fn editor_wndproc(
                     } else {
                         None
                     };
+                    // A click with the mosaic tool points at a column of figures.
+                    if st.tool == ToolKind::Blur && committed.is_none() {
+                        let at = (st.drag_start.x as i32, st.drag_start.y as i32);
+                        st.start_redact(hwnd, Some(at));
+                    }
                     st.drawing = false;
                     st.pen_smoothed = false;
                     st.pen_points.clear();
@@ -5086,6 +5123,7 @@ mod tests {
         // Nothing found: the queued export is dropped so the user can look first.
         let done = RedactDone {
             scanned: img.clone(),
+            column: None,
             res: Ok(vec![]),
         };
         st.finish_auto_redact(none, done);
@@ -5101,6 +5139,7 @@ mod tests {
         let old = ImageBuf::new_solid(300, 300, Rgba::new(20, 20, 20, 255));
         let done = |scanned| RedactDone {
             scanned,
+            column: None,
             res: Ok(vec![(SensitiveKind::Email, rect)]),
         };
         st.finish_auto_redact(none, done(old));

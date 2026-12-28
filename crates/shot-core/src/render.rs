@@ -140,7 +140,30 @@ fn mosaic_noise(bx: i32, by: i32) -> f32 {
     ((h ^ (h >> 15)) & 0xFFFF) as f32 / 32767.5 - 1.0
 }
 
+/// The colour behind text, when most of `r` has it.
+fn flat_background(img: &ImageBuf, r: RectI) -> Option<[u8; 3]> {
+    let at = |i: i32| {
+        let off = ((r.y + i / r.w) as usize * img.width as usize + (r.x + i % r.w) as usize) * 4;
+        [img.data[off], img.data[off + 1], img.data[off + 2]]
+    };
+    let total = r.w * r.h;
+    // An odd step does not keep landing on the same columns.
+    let step = (total / 16_384).max(1) | 1;
+    let mut seen = std::collections::HashMap::<[u8; 3], u32>::new();
+    for i in (0..total).step_by(step as usize) {
+        *seen.entry(at(i)).or_default() += 1;
+    }
+    let count: u32 = seen.values().sum();
+    let (bg, _) = seen.iter().max_by_key(|(c, n)| (**n, **c))?;
+    let like = |c: &[u8; 3]| c.iter().zip(bg).all(|(a, b)| a.abs_diff(*b) <= 8);
+    let same: u32 = seen.iter().filter(|(c, _)| like(c)).map(|(_, n)| n).sum();
+    (same * 2 >= count).then_some(*bg)
+}
+
 /// Mask a rectangle with a synthetic mosaic.
+///
+/// Over text on a plain background it is made of the background colour and fixed noise only, so
+/// even the length of a masked price does not show. Anything else keeps its rough colours:
 ///
 /// A classic mosaic averages the pixels under each block, and text hidden that way can be recovered
 /// by guessing characters and comparing averages. Here blocks only borrow the colour range of a
@@ -153,6 +176,22 @@ pub fn apply_pixelate_redact(img: &mut ImageBuf, rect: RectI, block_size: u32) {
     let bs = block_size.max(4) as i32;
     let cell = bs * 4;
     let sw = img.width as usize;
+    if let Some(bg) = flat_background(img, r) {
+        let light = bg.iter().map(|c| *c as u32).sum::<u32>() >= 3 * 128;
+        let ink = if light { 0.0 } else { 255.0 };
+        for py in r.y..r.y + r.h {
+            for px in r.x..r.x + r.w {
+                let k = mosaic_noise((px - r.x) / bs, (py - r.y) / bs) * 0.22 + 0.22;
+                let off = (py as usize * sw + px as usize) * 4;
+                for c in 0..3 {
+                    let b = bg[c] as f32;
+                    img.data[off + c] = (b + (ink - b) * k).round() as u8;
+                }
+                img.data[off + 3] = 255;
+            }
+        }
+        return;
+    }
     // Never leave a sliver as its own cell: it would sit on too few pixels.
     let cells = |from: i32, len: i32| {
         let n = (len / cell).max(1);
@@ -1833,6 +1872,33 @@ mod tests {
             img.data
         };
         assert_eq!(secret(0), secret(7));
+    }
+
+    #[test]
+    fn mask_over_plain_background_hides_how_long_the_text_was() {
+        let masked = |ink: RectI| {
+            let mut img = ImageBuf::new_solid(200, 40, Rgba::new(250, 250, 250, 255));
+            for y in ink.y..ink.y + ink.h {
+                for x in (ink.x..ink.x + ink.w).step_by(3) {
+                    let i = (y as usize * 200 + x as usize) * 4;
+                    img.data[i..i + 3].copy_from_slice(&[20, 20, 20]);
+                }
+            }
+            let r = RectI {
+                x: 10,
+                y: 8,
+                w: 180,
+                h: 24,
+            };
+            apply_pixelate_redact(&mut img, r, 15);
+            img.data
+        };
+        let ink = |x, w| RectI { x, y: 12, w, h: 16 };
+        let (long, short) = (masked(ink(14, 170)), masked(ink(150, 34)));
+        assert!(long == short);
+        // Still a visible mosaic, not a blank patch.
+        let shades: std::collections::HashSet<u8> = long.iter().step_by(4).copied().collect();
+        assert!(shades.len() > 6);
     }
 
     #[test]

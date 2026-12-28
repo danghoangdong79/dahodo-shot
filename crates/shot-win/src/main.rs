@@ -100,7 +100,7 @@ fn main() {
         }
         Some("--test-redact") => {
             let Some(inp) = args.get(1).map(PathBuf::from) else {
-                eprintln!("Usage: dahodo-shot --test-redact <in.png> <out.png>");
+                eprintln!("Usage: dahodo-shot --test-redact <in.png> <out.png> [x y]");
                 std::process::exit(2);
             };
             let out = args
@@ -114,7 +114,13 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let hits = match ocr::scan_sensitive(&img) {
+            // With `x y`, mask the column of figures at that point instead.
+            let at = |i: usize| args.get(i).and_then(|v| v.parse::<i32>().ok());
+            let found = match (at(3), at(4)) {
+                (Some(x), Some(y)) => ocr::scan_column(&img, (x, y)),
+                _ => ocr::scan_sensitive(&img),
+            };
+            let hits = match found {
                 Ok(h) => h,
                 Err(e) => {
                     eprintln!("OCR error: {e}");

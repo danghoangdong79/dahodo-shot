@@ -1,3 +1,4 @@
+pub mod column;
 pub mod config;
 pub mod glyphs;
 pub mod i18n;
@@ -6,6 +7,7 @@ pub mod redact;
 pub mod render;
 pub mod textseg;
 
+pub use column::find_column;
 pub use config::{AppSettings, DEFAULT_HOTKEY_MODS, DEFAULT_HOTKEY_VK, format_hotkey};
 pub use i18n::{Language, Strings};
 pub use model::{

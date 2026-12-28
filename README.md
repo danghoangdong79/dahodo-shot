@@ -4,8 +4,8 @@
 
 <h1>Dahodo Shot</h1>
 
-<p><strong>Hide API keys, IPs, emails and phone numbers before you paste a screenshot.</strong><br/>
-A native Windows screenshot tool in one 1.3 MB file. Everything runs on your PC.</p>
+<p><strong>Hide API keys, emails, phone numbers and prices before you paste a screenshot.</strong><br/>
+A native Windows screenshot tool in one small file, under 2 MB. Everything runs on your PC.</p>
 
 <p>
   <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><img src="https://img.shields.io/github/v/release/danghoangdong79/dahodo-shot?style=flat-square&color=4ade80&label=Release" alt="Latest release" /></a>
@@ -17,6 +17,7 @@ A native Windows screenshot tool in one 1.3 MB file. Everything runs on your PC.
   <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
   <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#auto-redact">Auto-Redact</a> &nbsp;·&nbsp;
+  <a href="#hide-prices">Hide prices</a> &nbsp;·&nbsp;
   <a href="#clouds-and-notes">Clouds and notes</a> &nbsp;·&nbsp;
   <a href="#shortcuts">Shortcuts</a>
 </p>
@@ -28,13 +29,13 @@ A native Windows screenshot tool in one 1.3 MB file. Everything runs on your PC.
 ## What it does
 
 1. **`PrtSc`** to capture a window or drag a region. You edit right where you captured, or in a window if you prefer.
-2. **`Shift+X`** to find and mask secrets.
+2. **`Shift+X`** to find and mask secrets. For [prices](#hide-prices), press `X` and click one.
 3. Mark it up: [revision clouds with notes](#clouds-and-notes), arrows you can bend, step numbers, highlighter, crop.
 4. **`Enter`** copies and closes. No file is left on your desktop unless you ask for one.
 
 <div align="center">
   <img src="docs/images/hero-editor.png" alt="Editor with three masked secrets, a revision cloud around an error, and a note pointing at it" width="94%" />
-  <br/><sub>Real window of v0.8.8: one click on the shield masked the key, the host and the email. All data shown is made up.</sub>
+  <br/><sub>Real app window: one click on the shield masked the key, the host and the email. All data shown is made up.</sub>
 </div>
 
 ## Clouds and notes
@@ -50,19 +51,35 @@ Made for marking up drawings, orders and error logs.
 - **Readable on any screen.** Text, lines and cloud puffs follow the display scale of the screen you captured. Four text sizes, or use the mouse wheel; the app remembers.
 - **Light on light, dark on dark.** White pages get a white note card and a thin white edge around each line, so marks stand out without a heavy shadow.
 
+## Hide prices
+
+Send a quotation or a contract page without the numbers. Press `X`, then click a price.
+
+<div align="center">
+  <img src="docs/images/prices.png" alt="A sample quotation before and after: unit prices, amounts, the total and the amount in words are masked, quantities stay readable" width="94%" />
+  <br/><sub>Three clicks: Amount, Unit price, and the figure in the sentence. All data shown is made up.</sub>
+</div>
+
+- **In a table, the whole column goes**, totals included. Quantities and names stay. Clicking the column heading works too.
+- **In a sentence, only that amount goes**, together with the amount written out in words next to it (English and Vietnamese).
+- **All masks in a column are equally wide**, so the number of digits does not show.
+- **Not automatic.** `Shift+X` leaves prices alone, and an amount repeated elsewhere on the page needs its own click. `Ctrl+Z` takes back one click.
+
+On made-up samples, 156 clicks in tables hid all 1,092 figures, and 144 clicks on contract pages, half of them blurred and tilted like a scan, hid every amount. Masks sometimes cover the word next to the amount, as they do with "is" in the picture. The tests are [`column_bench.py`](tests/column_bench.py) and [`contract_bench.py`](tests/contract_bench.py).
+
 ## Auto-Redact
 
 It looks for API keys and tokens (`sk-`, `ghp_`, `AKIA`, JWT and other long random strings), IPv4 addresses, emails, phone numbers, and values next to names like `PASSWORD`, `SECRET` or `TOKEN`.
 
 - **Offline.** It uses the text recognition built into Windows, in-process. No upload, no temporary image on disk.
 - **It re-reads what OCR skips.** Windows OCR often drops long random strings, which is what a key looks like. The app finds text from the pixels first, then reads each unspaced string in short pieces.
-- **The mosaic cannot be averaged back into text.** Blocks are filled with fixed noise in the surrounding colours instead of the average of the characters under them.
+- **The mosaic cannot be averaged back into text.** On a plain background, blocks use only the background colour and fixed noise. Elsewhere they borrow the rough colours of a larger area, never the average of the characters under them.
 - **Copy waits for the scan.** Pressing `Enter` early does not export an unmasked image.
 
 > [!IMPORTANT]
 > Auto-Redact is a helper, not a guarantee. **Always look at the image before you send it**, and cover anything it missed with the mosaic tool (`X`).
 
-How often does it miss? On a synthetic set (7 kinds of secret, 4 fonts, 4 sizes, light and dark, 224 lines) it masked 216. All 8 misses were AWS secret keys set in bold Courier. It also masked 1 of 256 harmless lines by mistake. Your screens will differ. Run it yourself with [`tests/redact_bench.py`](tests/redact_bench.py), and please [open an issue](https://github.com/danghoangdong79/dahodo-shot/issues) with a made-up sample if something slips through.
+How often does it miss? On a synthetic set (7 kinds of secret, 4 fonts, 4 sizes, light and dark, 224 lines) it masked 216. All 8 misses were AWS secret keys set in bold Courier. It also masked 1 of 256 harmless lines by mistake. On a second set, with Vietnamese phone numbers, amounts and dates, it missed 4 of 352 and masked 4 of 384 by mistake. Your screens will differ. Run it yourself with [`tests/redact_bench.py`](tests/redact_bench.py), and please [open an issue](https://github.com/danghoangdong79/dahodo-shot/issues) with a made-up sample if something slips through.
 
 ## Install
 
@@ -106,6 +123,7 @@ Checked in December 2026 against the [Snipping Tool](https://support.microsoft.c
 |---|---|
 | `PrtSc` | Capture: click a window or drag a region |
 | `Shift+X` | Auto-Redact |
+| `X`, then click a price | Mask that amount or its whole column |
 | `A` `R` `C` `H` | Arrow, shape, revision cloud, highlighter |
 | `T` `N` `D` `X` | Note, step number, pen, mosaic |
 | `Enter` or `Ctrl+C` | Copy and close |

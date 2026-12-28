@@ -1,7 +1,9 @@
 //! Offline text recognition through the OCR engine built into Windows (`Windows.Media.Ocr`).
 //! Called in-process: no helper process and no temporary image on disk.
 
-use shot_core::{ImageBuf, RectI, SensitiveKind, find_sensitive, normalized_crop, segment_text};
+use shot_core::{
+    ImageBuf, RectI, SensitiveKind, find_column, find_sensitive, normalized_crop, segment_text,
+};
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Security::Cryptography::CryptographicBuffer;
@@ -154,4 +156,22 @@ pub fn scan_sensitive(img: &ImageBuf) -> Result<Vec<(SensitiveKind, RectI)>, Str
                 .unwrap_or_default()
         },
     ))
+}
+
+/// Every figure in the column at `at`, as equally wide rectangles.
+pub fn scan_column(img: &ImageBuf, at: (i32, i32)) -> Result<Vec<(SensitiveKind, RectI)>, String> {
+    let reader = Reader::new()?;
+    let words = reader.words(img)?;
+    let runs = segment_text(img);
+    let read = |rect, text_h| {
+        reader
+            .read(&normalized_crop(img, rect, text_h))
+            .and_then(|r| r.Text())
+            .map(|t| t.to_string())
+            .unwrap_or_default()
+    };
+    Ok(find_column(&words, &runs, at, img.width, img.height, read)
+        .into_iter()
+        .map(|r| (SensitiveKind::Figure, r))
+        .collect())
 }

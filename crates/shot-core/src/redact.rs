@@ -12,6 +12,8 @@ pub enum SensitiveKind {
     SecretToken,
     IpAddress,
     Phone,
+    /// A figure in a column the user pointed at. Never found on its own.
+    Figure,
 }
 
 fn trim_edge_punct(s: &str) -> &str {
@@ -73,8 +75,24 @@ fn is_ipv4(s: &str) -> bool {
         };
         nums[i] = v;
     }
+    // `1.250.000.000` is money. Zero-padded addresses (`192.168.001.010`) pad every octet.
+    if parts.contains(&"000") && (parts.iter().any(|p| p.len() != 3) || parts[3] == "000") {
+        return false;
+    }
     // Ignore version-like 0.x.x.x
     nums[0] != 0
+}
+
+/// Vietnamese money: `120.000.000`, `1.250.000.000`. Amounts never start with 0, phone numbers do.
+/// Four groups or more must end in `000`, otherwise it could be an IP address.
+fn is_dotted_amount(s: &str) -> bool {
+    let groups: Vec<&str> = s.split('.').collect();
+    groups.len() >= 2
+        && (1..=3).contains(&groups[0].len())
+        && !groups[0].starts_with('0')
+        && groups[1..].iter().all(|g| g.len() == 3)
+        && groups.iter().all(|g| g.chars().all(|c| c.is_ascii_digit()))
+        && (groups.len() <= 3 || groups.ends_with(&["000"]))
 }
 
 fn is_secret_token(s: &str) -> bool {
@@ -137,15 +155,36 @@ fn is_phone(s: &str) -> bool {
     {
         return false;
     }
-    // Common VN mobile (03/05/07/08/09, +84) or international (+...) with 9-12 digits
-    s.starts_with('+')
-        || (digits.len() == 10
-            && (digits.starts_with("03")
-                || digits.starts_with("05")
-                || digits.starts_with("07")
-                || digits.starts_with("08")
-                || digits.starts_with("09")))
-        || (digits.len() == 11 && digits.starts_with("84"))
+    // `84.000.000.000` and `+120.000.000` are money: no subscriber number starts with 0 or ends in
+    // six zeros, except round Vietnamese ones (`+84 900 000 000`).
+    let vn = digits.starts_with("84") && !digits.starts_with("840");
+    if s.starts_with('+') {
+        return vn || !digits.ends_with("000000");
+    }
+    // Common VN mobile (03/05/07/08/09), landline (02x, 11 digits) or 84 without the plus
+    (digits.len() == 10
+        && (digits.starts_with("03")
+            || digits.starts_with("05")
+            || digits.starts_with("07")
+            || digits.starts_with("08")
+            || digits.starts_with("09")))
+        || (digits.len() == 11 && (vn || digits.starts_with("02")))
+}
+
+/// `is_phone` for OCR text, where `000` often comes back as `OOO`.
+fn reads_as_phone(s: &str) -> bool {
+    s.contains(|c: char| c.is_ascii_digit() || c == '.') && is_phone(&number_text(s))
+}
+
+/// `28.12.2026`, `28-12-2026`, also when OCR lost a separator (`28.122026`).
+fn is_date(s: &str) -> bool {
+    let d: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    let between = |s: &str, max: u8| s.parse::<u8>().is_ok_and(|v| (1..=max).contains(&v));
+    d.len() == 8
+        && !s.starts_with('+')
+        && between(&d[..2], 31)
+        && between(&d[2..4], 12)
+        && (d[4..].starts_with("19") || d[4..].starts_with("20"))
 }
 
 pub fn classify_sensitive(word: &str) -> Option<SensitiveKind> {
@@ -175,7 +214,7 @@ fn classify_token(clean: &str) -> Option<SensitiveKind> {
     if is_secret_token(clean) {
         return Some(SensitiveKind::SecretToken);
     }
-    if is_ipv4(clean) {
+    if is_ipv4(clean) || is_ipv4(&number_text(clean)) {
         return Some(SensitiveKind::IpAddress);
     }
     if let Some((_, rhs)) = clean.split_once('@')
@@ -183,7 +222,7 @@ fn classify_token(clean: &str) -> Option<SensitiveKind> {
     {
         return Some(SensitiveKind::IpAddress);
     }
-    if is_phone(clean) {
+    if reads_as_phone(clean) {
         return Some(SensitiveKind::Phone);
     }
     None
@@ -193,7 +232,7 @@ fn is_ocr_connector(s: &str) -> bool {
     matches!(s, "." | "-" | "_" | "@" | ":" | "=" | "—" | "–" | "+" | "/")
 }
 
-fn union_rect(a: RectI, b: RectI) -> RectI {
+pub(crate) fn union_rect(a: RectI, b: RectI) -> RectI {
     let x0 = a.x.min(b.x);
     let y0 = a.y.min(b.y);
     let x1 = (a.x + a.w).max(b.x + b.w);
@@ -267,7 +306,7 @@ fn is_secret_label(text: &str) -> bool {
 }
 
 /// OCR swaps look-alikes inside numbers (`203.O.ll3.42`).
-fn as_digits(s: &str) -> String {
+pub(crate) fn as_digits(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             'O' | 'o' | 'Q' | 'Ø' | 'ø' | '€' => '0',
@@ -279,12 +318,39 @@ fn as_digits(s: &str) -> String {
         .collect()
 }
 
+/// Text made only of digits, separators and look-alikes, read as a number: small zeros come back as
+/// `ooo`, slashed ones as `eee`, 9 as `g`. Anything else (`Bill`, `v0.8.2`) is returned unchanged.
+fn number_text(s: &str) -> String {
+    let mut n = 0;
+    let mapped: String = as_digits(s)
+        .chars()
+        .map(|c| match c {
+            'e' => '0',
+            'g' | 'q' => '9',
+            c => c,
+        })
+        .inspect(|c| n += usize::from(c.is_ascii_digit()))
+        .collect();
+    let numeric = mapped
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | ':' | ' '));
+    if numeric && (n >= 3 || s.contains(|c: char| c.is_ascii_digit())) {
+        mapped
+    } else {
+        s.to_string()
+    }
+}
+
 fn contains_ipv4(s: &str) -> bool {
     // Any four octets in a row: joining pieces can leave an extra one in front.
     as_digits(s)
         .split(|c: char| !(c.is_ascii_digit() || c == '.'))
         .any(|t| {
-            let parts: Vec<&str> = t.trim_matches('.').split('.').collect();
+            let t = t.trim_matches('.');
+            if is_dotted_amount(t) {
+                return false;
+            }
+            let parts: Vec<&str> = t.split('.').collect();
             parts.windows(4).any(|p| {
                 // A clipped neighbour can add a digit at either end (`1203.0.113.42`).
                 let first = &p[0][p[0].len().saturating_sub(3)..];
@@ -395,7 +461,7 @@ fn merge_pieces(pieces: &[String]) -> String {
     out
 }
 
-fn center_in(r: &RectI, run: &RectI) -> bool {
+pub(crate) fn center_in(r: &RectI, run: &RectI) -> bool {
     let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
     let s = run.h / 3;
     cx >= run.x - 2 && cx <= run.x + run.w + 2 && cy >= run.y - s && cy <= run.y + run.h + s
@@ -414,14 +480,18 @@ fn spaced_phones(words: &[(String, RectI)]) -> Vec<RectI> {
             let t = t
                 .trim()
                 .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')'));
+            let t = number_text(t);
+            let t = t.as_str();
             let phone_chars = t
                 .chars()
                 .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'));
+            // In `028 12102034` the second group is no date, but `12.10.2034` is.
+            let date = is_date(t) && (j == i || t.contains(['.', '-']));
             let near = j == i
                 || (r.x - (rect.x + rect.w) <= rect.h.max(r.h)
                     && r.x >= rect.x
                     && (r.y - rect.y).abs() <= rect.h.max(r.h) / 2);
-            if t.is_empty() || !phone_chars || !near {
+            if t.is_empty() || !phone_chars || !near || date {
                 break;
             }
             joined.push_str(t);
@@ -509,6 +579,12 @@ pub fn find_sensitive(
         let readable = covered * 2 >= run.rect.w;
         let rhs = plain.rsplit_once('=').map_or(plain.as_str(), |(_, r)| r);
         let value_chars = chars.saturating_sub(from);
+        // The whole amount or date was read in one go: a bad seam between pieces must not turn it
+        // into an IP address or a phone number.
+        let number = as_digits(rhs);
+        let number = number.trim_matches(|c: char| !c.is_ascii_digit());
+        let harmless = (is_dotted_amount(number) || number.contains('.') && is_date(number))
+            && rhs.chars().count() + from >= run.glyphs.len();
         let judge = |pieces: &[String]| {
             let text = merge_pieces(pieces);
             let text = text.as_str();
@@ -516,8 +592,11 @@ pub fn find_sensitive(
             // `KEY=process.env.API_KEY`, `KEY=getKey()` are code, not secrets.
             let code =
                 text.contains(['(', '$', '{']) || text.contains("env") || rhs.contains("env");
-            if contains_ipv4(text) || contains_ipv4(rhs) {
+            if !harmless && contains_ipv4(text) || contains_ipv4(rhs) {
                 Some(SensitiveKind::IpAddress)
+            } else if !harmless && pieces.len() == 1 && reads_as_phone(trim_edge_punct(text)) {
+                // Only when read in one go: badly joined pieces of an amount can look like a phone.
+                Some(SensitiveKind::Phone)
             } else if contains_email(text) || contains_email(rhs) {
                 Some(SensitiveKind::Email)
             } else if value_chars >= 12 && (has_key_prefix(text) || has_key_prefix(rhs))
@@ -562,7 +641,7 @@ pub fn find_sensitive(
             let seen: String = words
                 .iter()
                 .filter(|(_, w)| center_in(w, &r.rect))
-                .map(|(t, _)| as_digits(t))
+                .map(|(t, _)| as_digits(&number_text(t)))
                 .collect();
             let phone = |s: &str| s.chars().all(|c| c.is_ascii_digit() || c == '+');
             if seen.is_empty() {
@@ -662,7 +741,17 @@ fn snap_to_ink(rect: RectI, chars: usize, runs: &[TextRun]) -> RectI {
         let value = run.span(from, run.glyphs.len());
         let value_chars = run.char_count().saturating_sub(from);
         if value_chars * 10 <= chars * 14 && rect.x + rect.w > value.x {
-            return value;
+            // A wide gap (`203.0.1` `13.42`) can split one string into two runs: keep the rest too.
+            let slack = rect.h / 4;
+            let mut r = value;
+            if from == 0 && rect.x < r.x - slack {
+                r.w += r.x - rect.x;
+                r.x = rect.x;
+            }
+            if rect.x + rect.w > r.x + r.w + slack {
+                r.w = rect.x + rect.w - r.x;
+            }
+            return snap_height(r, runs);
         }
         let mut r = snap_height(rect, runs);
         for g in &run.glyphs {
@@ -824,6 +913,157 @@ mod tests {
         assert_eq!(hits[0].1.x, 99);
     }
 
+    /// Four 0.8.8 phone misses, the four that already worked, and the same with OCR's `OOO`.
+    #[test]
+    fn masks_vietnamese_phone_numbers() {
+        for phone in [
+            "0900 000 000",
+            "0900 OOO OOO",
+            "0333 000 999",
+            "0333 OOO 999",
+            "028 3822 0000",
+            "028 3822 OOOO",
+            "(028) 3822 0000",
+            "0236 3822 000",
+            "0900.000.000",
+            "0900.OOO.ooo",
+            "028.3822.0000",
+            "0912 345 678",
+            "0987 654 321",
+            "0905 111 222",
+            "0905 lll 222",
+            "€906 eee €36",
+            "ogoo ooo ooo",
+            "egee.eee.eee",
+            "028 12102034",
+            "0938000123",
+            "+84 900 OOO OOO",
+            "84.912.345.678",
+            "+84.912.345.000",
+            "+855 123 456",
+        ] {
+            let mut x = 48;
+            let mut w = words(&[("thoai", 0, 0, 38)]);
+            for part in phone.split(' ') {
+                let width = part.chars().count() as i32 * 10 - 2;
+                w.extend(words(&[(part, x, 0, width)]));
+                x += width + 10;
+            }
+            let hits = find_sensitive(&w, &[], 900, 200, |_, _| String::new());
+            assert_eq!(hits.len(), 1, "{phone}: {hits:?}");
+            assert_eq!(hits[0].0, SensitiveKind::Phone, "{phone}");
+            assert!(hits[0].1.x > 38, "{phone}: label stays readable");
+            assert!(hits[0].1.x + hits[0].1.w >= x - 10, "{phone}: half masked");
+        }
+        // OCR skipped the number entirely; only the short pieces can tell.
+        let phone = "0900.OOO.OOO";
+        let hits = find_sensitive(&[], &[run(0, 0, phone.len(), None)], 900, 200, |rect, _| {
+            let a = (rect.x / 10) as usize;
+            phone[a..a + ((rect.w + 2) / 10) as usize].to_string()
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, SensitiveKind::Phone);
+    }
+
+    #[test]
+    fn tells_money_from_ip_addresses() {
+        for amount in [
+            "1.250.000.000",
+            "120.000.000",
+            "5.000.000",
+            "15.000.000",
+            "3.000.000",
+            "1.000.000",
+            "10.000.000",
+            "12.500.000",
+            "150.000",
+            "3,000,000",
+            "2.000.000.000",
+            "200.000.000.000",
+            "+120.000.000",
+            "+1.250.000.000",
+            "-120.000.000",
+            "84.000.000.000",
+            "120.250.200",
+        ] {
+            let seen = amount.replace("000", "OOO");
+            for text in [amount, seen.as_str()] {
+                assert_eq!(classify_sensitive(text), None, "{text}");
+                let w = words(&[(text, 0, 0, text.len() as i32 * 10 - 2)]);
+                // Pieces that join badly (`120.000.001` + `0.000`), as Windows OCR returns them.
+                let hits = find_sensitive(&w, &[run(0, 0, text.len(), None)], 900, 200, |r, _| {
+                    let a = (r.x / 10) as usize;
+                    let piece = &amount[a..a + ((r.w + 2) / 10) as usize];
+                    if a == 0 {
+                        format!("{piece}1")
+                    } else {
+                        piece.to_string()
+                    }
+                });
+                assert!(hits.is_empty(), "{text}: {hits:?}");
+            }
+        }
+        for ip in [
+            "203.0.113.42",
+            "192.168.1.10",
+            "10.0.0.1",
+            "8.8.8.8",
+            "127.0.0.1",
+            "192.168.100.200:8080",
+            "100.100.100.200",
+            "255.255.255.0",
+            "192.168.001.010",
+            "203.013.0.1",
+            "2e3.e.113.42",
+            "le.e.e.l",
+        ] {
+            assert_eq!(
+                classify_sensitive(ip),
+                Some(SensitiveKind::IpAddress),
+                "{ip}"
+            );
+            let w = words(&[(ip, 0, 0, ip.len() as i32 * 10 - 2)]);
+            let hits = find_sensitive(&w, &[run(0, 0, ip.len(), None)], 900, 200, |r, _| {
+                let a = (r.x / 10) as usize;
+                ip[a..a + ((r.w + 2) / 10) as usize].to_string()
+            });
+            assert_eq!(hits.len(), 1, "{ip}");
+            assert_eq!(hits[0].0, SensitiveKind::IpAddress, "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_date_next_to_a_number_is_not_a_phone() {
+        for (date, n) in [
+            ("02.12.2026", "100"),
+            ("02.122026", "100"),
+            ("02122026", "100"),
+            ("03-12-2026", "10"),
+        ] {
+            let w = words(&[(date, 0, 0, 98), (n, 108, 0, 28)]);
+            let hits = find_sensitive(&w, &[], 900, 200, |_, _| String::new());
+            assert!(hits.is_empty(), "{date} {n}: {hits:?}");
+        }
+        // `+120.000.000` whose dots OCR missed.
+        for w in [
+            words(&[("+120", 0, 0, 38), ("OOO", 48, 0, 28), ("OOO", 86, 0, 28)]),
+            words(&[("+120000.000", 0, 0, 108)]),
+        ] {
+            let hits = find_sensitive(&w, &[], 900, 200, |_, _| String::new());
+            assert!(hits.is_empty(), "{w:?}: {hits:?}");
+        }
+    }
+
+    /// A wide gap after `1` splits the ink in two; 0.8.8 left `13.42` readable.
+    #[test]
+    fn masks_the_whole_address_when_the_ink_is_split() {
+        let w = words(&[("203.0.113.42", 0, 0, 123)]);
+        let runs = [run(0, 0, 7, None), run(75, 0, 5, None)];
+        let hits = find_sensitive(&w, &runs, 900, 200, |_, _| String::new());
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].1.x + hits[0].1.w >= 123, "{hits:?}");
+    }
+
     #[test]
     fn leaves_ordinary_code_alone() {
         for safe in [
@@ -864,6 +1104,10 @@ mod tests {
             "PROJ_2026",
             "BTCUSD",
             "123,456,789",
+            "google.google",
+            "e.g.",
+            "i.e.",
+            "Bill",
             "https://example.com/docs/",
             "C:\\Projects\\dahodo-shot",
             "localhost",
