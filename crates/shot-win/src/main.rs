@@ -18,8 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shot_core::{
-    Annotation, AppSettings, Document, find_sensitive_regions, load_png, make_demo_document,
-    render_final, save_png,
+    Annotation, AppSettings, Document, load_png, make_demo_document, render_final, save_png,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -115,14 +114,13 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let words = match ocr::extract_word_boxes_native(&img) {
-                Ok(w) => w,
+            let hits = match ocr::scan_sensitive(&img) {
+                Ok(h) => h,
                 Err(e) => {
                     eprintln!("OCR error: {e}");
                     std::process::exit(1);
                 }
             };
-            let hits = find_sensitive_regions(&words, img.width, img.height);
             let mut doc = Document::new(img);
             doc.beautify.enabled = false;
             let anns: Vec<Annotation> = hits
@@ -139,8 +137,7 @@ fn main() {
                 std::process::exit(1);
             }
             println!(
-                "OCR words: {} | Redacted sensitive regions: {} -> {}",
-                words.len(),
+                "Redacted sensitive regions: {} -> {}",
                 hits.len(),
                 out.display()
             );

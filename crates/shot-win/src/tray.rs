@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use shot_core::{AppSettings, format_hotkey};
 use windows_sys::Win32::Foundation::{
@@ -26,11 +26,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, HTCLIENT, IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
+    SM_CYSCREEN, SW_SHOW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::d2d::{
@@ -51,6 +52,8 @@ const ID_FOLDER: usize = 1002;
 const ID_QUIT: usize = 1003;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Notify the running System Tray host to reload global hotkeys & tooltip live after Settings change.
@@ -102,6 +105,23 @@ unsafe fn apply_hotkeys_and_tip(hwnd: HWND, update_tip: bool) {
             nid.szTip[..n].copy_from_slice(&tip[..n]);
             Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
+    }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) -> NOTIFYICONDATAW {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = TRAY_ICON.load(Ordering::SeqCst) as _;
+        let tip = wide("Dahodo Shot");
+        let n = tip.len().min(nid.szTip.len());
+        nid.szTip[..n].copy_from_slice(&tip[..n]);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+        nid
     }
 }
 
@@ -167,17 +187,10 @@ pub fn run_tray_loop() {
         TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
 
         // Add tray icon first, then register configured hotkeys & update tooltip
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = tray_icon;
-        let tip = wide("Dahodo Shot");
-        let n = tip.len().min(nid.szTip.len());
-        nid.szTip[..n].copy_from_slice(&tip[..n]);
-        Shell_NotifyIconW(NIM_ADD, &nid);
+        TRAY_ICON.store(tray_icon as isize, Ordering::SeqCst);
+        let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        TASKBAR_CREATED.store(taskbar_created, Ordering::SeqCst);
+        let nid = add_tray_icon(hwnd);
 
         apply_hotkeys_and_tip(hwnd, true);
 
@@ -210,6 +223,12 @@ unsafe extern "system" fn tray_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        // Explorer restarted: the taskbar is new and has lost our icon.
+        if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::SeqCst) {
+            add_tray_icon(hwnd);
+            apply_hotkeys_and_tip(hwnd, true);
+            return 0;
+        }
         match msg {
             WM_HOTKEY => {
                 let id = wparam as i32;

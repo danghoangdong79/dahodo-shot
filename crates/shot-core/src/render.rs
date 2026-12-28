@@ -70,50 +70,63 @@ fn pixmap_to_image(pm: &Pixmap) -> ImageBuf {
     ImageBuf::from_rgba(w, h, out)
 }
 
-/// Irreversibly pixelate a rectangle in-place on straight RGBA8 pixels.
+/// Fixed noise in -1..=1 for a mosaic block. Depends on position only, never on image content.
+fn mosaic_noise(bx: i32, by: i32) -> f32 {
+    let mut h = (bx as u32).wrapping_mul(0x9E37_79B1) ^ (by as u32).wrapping_mul(0x85EB_CA77);
+    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+    h = (h ^ (h >> 12)).wrapping_mul(0x297A_2D39);
+    ((h ^ (h >> 15)) & 0xFFFF) as f32 / 32767.5 - 1.0
+}
+
+/// Mask a rectangle with a synthetic mosaic.
+///
+/// A classic mosaic averages the pixels under each block, and text hidden that way can be recovered
+/// by guessing characters and comparing averages. Here blocks only borrow the colour range of a
+/// much larger cell (4x4 blocks) and are filled with fixed noise, so no block describes a glyph.
 pub fn apply_pixelate_redact(img: &mut ImageBuf, rect: RectI, block_size: u32) {
     let r = rect.clamp(img.width, img.height);
     if r.is_empty() {
         return;
     }
     let bs = block_size.max(4) as i32;
+    let cell = bs * 4;
     let sw = img.width as usize;
-
-    let mut by = r.y;
-    while by < r.y + r.h {
-        let bh = bs.min(r.y + r.h - by);
-        let mut bx = r.x;
-        while bx < r.x + r.w {
-            let bw = bs.min(r.x + r.w - bx);
-            let mut sr: u64 = 0;
-            let mut sg: u64 = 0;
-            let mut sb: u64 = 0;
-            let mut sa: u64 = 0;
-            let cnt = (bw * bh) as u64;
-            for py in by..by + bh {
-                for px in bx..bx + bw {
+    // Never leave a sliver as its own cell: it would sit on too few pixels.
+    let cells = |from: i32, len: i32| {
+        let n = (len / cell).max(1);
+        (0..n).map(move |i| {
+            let a = from + i * cell;
+            (a, if i == n - 1 { from + len } else { a + cell })
+        })
+    };
+    for (y0, y1) in cells(r.y, r.h) {
+        for (x0, x1) in cells(r.x, r.w) {
+            let (mut sum, mut sq) = ([0f64; 4], [0f64; 4]);
+            for py in y0..y1 {
+                for px in x0..x1 {
                     let off = (py as usize * sw + px as usize) * 4;
-                    sr += img.data[off] as u64;
-                    sg += img.data[off + 1] as u64;
-                    sb += img.data[off + 2] as u64;
-                    sa += img.data[off + 3] as u64;
+                    for c in 0..4 {
+                        let v = img.data[off + c] as f64;
+                        sum[c] += v;
+                        sq[c] += v * v;
+                    }
                 }
             }
-            let avg = [
-                (sr / cnt) as u8,
-                (sg / cnt) as u8,
-                (sb / cnt) as u8,
-                (sa / cnt) as u8,
-            ];
-            for py in by..by + bh {
-                for px in bx..bx + bw {
+            let cnt = ((x1 - x0) * (y1 - y0)) as f64;
+            let mean = sum.map(|s| s / cnt);
+            let dev: [f64; 4] =
+                std::array::from_fn(|c| (sq[c] / cnt - mean[c] * mean[c]).max(0.0).sqrt());
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let k = mosaic_noise((px - r.x) / bs, (py - r.y) / bs) as f64;
                     let off = (py as usize * sw + px as usize) * 4;
-                    img.data[off..off + 4].copy_from_slice(&avg);
+                    for c in 0..3 {
+                        img.data[off + c] = (mean[c] + dev[c] * k).round().clamp(0.0, 255.0) as u8;
+                    }
+                    img.data[off + 3] = mean[3].round() as u8;
                 }
             }
-            bx += bs;
         }
-        by += bs;
     }
 }
 
@@ -1988,11 +2001,59 @@ mod tests {
         );
         let p_left = img.data[(16 * 64 + 16) * 4];
         let p_right = img.data[(16 * 64 + 31) * 4];
-        assert_eq!(
-            p_left, p_right,
-            "redacted block must average pixels uniformly"
-        );
-        assert!(p_left > 100 && p_left < 160);
+        assert_eq!(p_left, p_right, "one block is one flat colour");
+        assert_eq!(img.data[(16 * 64 + 15) * 4], 10, "outside stays untouched");
+    }
+
+    #[test]
+    fn mosaic_does_not_depend_on_which_glyphs_were_hidden() {
+        // Same amount of ink in a different arrangement must give the same mosaic.
+        let rect = RectI {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 32,
+        };
+        let secret = |phase: usize| {
+            let mut img = ImageBuf::new_solid(64, 32, Rgba::new(12, 14, 18, 255));
+            for y in 8..24 {
+                for x in (0..64).filter(|x| (x + phase) % 16 < 4) {
+                    let o = (y * 64 + x) * 4;
+                    img.data[o..o + 3].copy_from_slice(&[250, 160, 160]);
+                }
+            }
+            apply_pixelate_redact(&mut img, rect, 16);
+            img.data
+        };
+        assert_eq!(secret(0), secret(7));
+    }
+
+    #[test]
+    fn undo_after_in_place_resize_keeps_the_mosaic_on_the_secret() {
+        let bg = Rgba::new(0, 0, 0, 255);
+        let mut doc = Document::new(ImageBuf::new_solid(400, 200, bg));
+        let blur = |x: i32| Annotation::Blur {
+            rect: RectI {
+                x,
+                y: 50,
+                w: 90,
+                h: 20,
+            },
+            block_size: 14,
+        };
+        doc.push(blur(70));
+        doc.push(blur(200));
+        // Left edge dragged 80 px outwards.
+        doc.rebase(ImageBuf::new_solid(480, 200, bg), 80.0, 0.0);
+        let x_of = |d: &Document, i: usize| match &d.annotations[i] {
+            Annotation::Blur { rect, .. } => rect.x,
+            _ => unreachable!(),
+        };
+        assert_eq!(x_of(&doc, 0), 150);
+        assert!(doc.undo());
+        assert_eq!(x_of(&doc, 0), 150);
+        assert!(doc.redo());
+        assert_eq!((x_of(&doc, 0), x_of(&doc, 1)), (150, 280));
     }
 
     #[test]

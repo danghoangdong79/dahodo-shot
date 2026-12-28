@@ -1,160 +1,121 @@
 <div align="center">
 
-<img src="assets/shot.ico" alt="Dahodo Shot Icon" width="64" height="64" />
+<img src="assets/shot.ico" alt="" width="64" height="64" />
 
 <h1>Dahodo Shot</h1>
 
-<p><strong>A <code>1.2 MB</code> native Rust screenshot &amp; annotation studio for Windows 11.</strong><br/>
-GPU Direct2D · Live Acrylic · CAD Revision Clouds · 1-Click Offline Auto-Redact</p>
+<p><strong>Hide API keys, IPs, emails and phone numbers before you paste a screenshot.</strong><br/>
+A native Windows screenshot tool in one 1.3 MB file. Everything runs on your PC.</p>
 
 <p>
-  <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><img src="https://img.shields.io/github/v/release/danghoangdong79/dahodo-shot?style=flat-square&color=4ade80&label=Release" alt="Latest Release" /></a>
-  <a href="https://github.com/danghoangdong79/dahodo-shot/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/danghoangdong79/dahodo-shot/ci.yml?style=flat-square&label=Windows%20CI" alt="CI Status" /></a>
-  <img src="https://img.shields.io/badge/Size-1.2%20MB%20single%20.exe-181a20?style=flat-square" alt="1.2 MB single exe" />
-  <img src="https://img.shields.io/badge/Idle%20RAM-~13%20MB-181a20?style=flat-square" alt="13 MB idle RAM" />
-  <img src="https://img.shields.io/badge/Offline-100%25%20Private-181a20?style=flat-square" alt="100% Offline" />
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/danghoangdong79/dahodo-shot?style=flat-square&color=38bdf8" alt="MIT License" /></a>
+  <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><img src="https://img.shields.io/github/v/release/danghoangdong79/dahodo-shot?style=flat-square&color=4ade80&label=Release" alt="Latest release" /></a>
+  <a href="https://github.com/danghoangdong79/dahodo-shot/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/danghoangdong79/dahodo-shot/ci.yml?style=flat-square&label=CI" alt="CI status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/danghoangdong79/dahodo-shot?style=flat-square&color=38bdf8" alt="MIT license" /></a>
 </p>
 
 <p>
-  <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><strong>⬇ Download Windows x64 (.exe)</strong></a> &nbsp;·&nbsp;
-  <a href="#quick-install">Quick Install</a> &nbsp;·&nbsp;
-  <a href="#highlights">Highlights</a> &nbsp;·&nbsp;
-  <a href="#comparison">Comparison</a> &nbsp;·&nbsp;
+  <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
+  <a href="#install">Install</a> &nbsp;·&nbsp;
+  <a href="#auto-redact">Auto-Redact</a> &nbsp;·&nbsp;
   <a href="#shortcuts">Shortcuts</a>
 </p>
 
-<br/>
-
-<img src="docs/images/demo.gif" alt="Dahodo Shot — Window Capture, 4x HEX Loupe, 1-Click Offline Auto-Redact, CAD Cloud & Acrylic Settings" width="94%" />
+<img src="docs/images/demo.gif" alt="A screenshot with a visible API key is captured, redacted with Shift+X, marked up and pasted into a chat" width="94%" />
 
 </div>
 
----
+## What it does
 
-## Highlights
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Native Speed, Zero Bloat</h3>
-      Single <code>~1.2 MB</code> portable Rust binary (~<code>13 MB</code> idle RAM). GPU-accelerated <code>Direct2D</code> + <code>DirectWrite</code> over native Windows 11 Live Acrylic — built for crisp <code>4K</code> high-DPI monitors. Zero Electron, zero WebView2, zero <code>.NET</code>.
-    </td>
-    <td width="50%" valign="top">
-      <h3>1-Click Offline Auto-Redact</h3>
-      Click the <strong>Shield</strong> icon (or <code>Shift+X</code>) to detect &amp; pixelate API keys (<code>sk-</code>, <code>gho_</code>, AWS, JWT), IPv4s, emails, and phones in under 1 second via built-in <code>Windows.Media.Ocr</code> + pure Rust rules — 100% offline.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Instant In-Place Annotation</h3>
-      Press <code>PrtSc</code> to auto-detect any window or drag a region with a <code>4×</code> <code>#HEX</code> loupe (<code>C</code> copies color). Release the mouse to <strong>annotate directly on screen</strong> with 8 live resize handles &amp; floating glass dock — zero window jump, or switch to Windowed mode anytime in Settings.
-    </td>
-    <td width="50%" valign="top">
-      <h3>Pro Annotations, Clutter-Free UI</h3>
-      Direct-drag every note, bend curved arrows freely, draw <strong>CAD Revision Clouds</strong> (Freehand <code>REVCLOUD</code> or Box), pick 6 arrows / 4 shapes via right-click icon capsules, customize 7 colors (16.7M picker), and crop in-place (<code>K</code>).
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Copy &amp; Discard by Default</h3>
-      <code>Ctrl+C</code> copies straight to clipboard and closes cleanly without piling up desktop clutter. Need a file? <code>Ctrl+S</code> saves to your chosen folder, <code>Ctrl+Shift+S</code> opens <em>Save As</em>, and optional Recycle Bin auto-clean keeps storage spotless.
-    </td>
-    <td width="50%" valign="top">
-      <h3>Always-On-Top Pin &amp; 4 Languages</h3>
-      Pin any capture as a floating borderless reference card (<code>P</code>, scroll to zoom, <code>Ctrl+Scroll</code> opacity). Instant UI switching across <strong>English · Tiếng Việt · 中文 · 日本語</strong> + 6 theme accents.
-    </td>
-  </tr>
-</table>
-
-<br/>
+1. **`PrtSc`** to capture a window or drag a region. You edit right where you captured, or in a window if you prefer.
+2. **`Shift+X`** to find and mask secrets.
+3. Mark it up: arrows you can bend, revision clouds, step numbers, notes, highlighter, crop.
+4. **`Enter`** copies and closes. No file is left on your desktop unless you ask for one.
 
 <div align="center">
-  <img src="docs/images/hero-inline.png" alt="Dahodo Shot v0.8.6 — Instant In-Place Overlay Annotation with 8 Live Resize Handles & Floating Glass Dock" width="94%" />
-  <br/>
-  <sub><strong>Instant In-Place Overlay Annotation (Zero Window Jump)</strong> · 8 live resize handles, CAD revision clouds, 1-click Auto-Redact &amp; floating Smoked-Glass dock</sub>
-  <br/><br/>
-  <table>
-    <tr>
-      <td align="center" width="50%">
-        <img src="docs/images/settings.png" alt="Dahodo Shot v0.8.6 General Settings — Inline or Window Mode, 4 Languages, Start with Windows" />
-        <sub><strong>General Settings (Live Acrylic)</strong> · Inline or Window mode, 4 languages, autostart &amp; Copy &amp; Discard</sub>
-      </td>
-      <td align="center" width="50%">
-        <img src="docs/images/settings-annotations.png" alt="Dahodo Shot v0.8.6 Annotations Settings — 6 Arrows, 4 Shapes, CAD Cloud & Frosted Glass Notes" />
-        <sub><strong>Annotations Settings</strong> · 6 bendable arrows, 4 shapes, CAD cloud modes &amp; frosted glass notes</sub>
-      </td>
-    </tr>
-  </table>
+  <img src="docs/images/hero-editor.png" alt="Editor with three masked secrets, a revision cloud around an error, a bent arrow and a note" width="94%" />
+  <br/><sub>Real output of v0.8.7: one click on the shield masked the key, the host and the email. All data shown is made up.</sub>
 </div>
 
----
+## Auto-Redact
 
-## Quick Install
+It looks for API keys and tokens (`sk-`, `ghp_`, `AKIA`, JWT and other long random strings), IPv4 addresses, emails, phone numbers, and values next to names like `PASSWORD`, `SECRET` or `TOKEN`.
 
-**Option 1 — Direct Download (Recommended):**
-Grab [`dahodo-shot-windows-x64.exe`](https://github.com/danghoangdong79/dahodo-shot/releases/latest) from Releases (SHA-256 verified in `SHA256SUMS.txt`) and double-click. Enable **Settings → General → Start with Windows** if you want it on sign-in.
+- **Offline.** It uses the text recognition built into Windows, in-process. No upload, no temporary image on disk.
+- **It re-reads what OCR skips.** Windows OCR often drops long random strings, which is what a key looks like. The app finds text from the pixels first, then reads each unspaced string in short pieces.
+- **The mosaic cannot be averaged back into text.** Blocks are filled with fixed noise in the surrounding colours instead of the average of the characters under them.
+- **Copy waits for the scan.** Pressing `Enter` early does not export an unmasked image.
 
-**Option 2 — PowerShell One-Liner (Install to LocalAppData + Launch):**
+> [!IMPORTANT]
+> Auto-Redact is a helper, not a guarantee. **Always look at the image before you send it**, and cover anything it missed with the mosaic tool (`X`).
+
+How often does it miss? On a synthetic set (7 kinds of secret, 4 fonts, 4 sizes, light and dark, 224 lines) it masked 216. All 8 misses were AWS secret keys set in bold Courier. It also masked 1 of 256 harmless lines by mistake. Your screens will differ. Run it yourself with [`tests/redact_bench.py`](tests/redact_bench.py), and please [open an issue](https://github.com/danghoangdong79/dahodo-shot/issues) with a made-up sample if something slips through.
+
+## Install
+
+Download [`dahodo-shot-windows-x64.exe`](https://github.com/danghoangdong79/dahodo-shot/releases/latest) and run it. There is no installer. To start it with Windows, turn on **Settings → General → Start with Windows**.
+
+Or from PowerShell:
+
 ```powershell
 $dir = "$env:LOCALAPPDATA\Programs\DahodoShot"; New-Item -ItemType Directory -Force $dir | Out-Null
 Invoke-WebRequest "https://github.com/danghoangdong79/dahodo-shot/releases/latest/download/dahodo-shot-windows-x64.exe" -OutFile "$dir\dahodo-shot.exe"
 Start-Process "$dir\dahodo-shot.exe"
 ```
 
-**Option 3 — Safe One-Shot Trial (`--try`):**
-```powershell
-.\dahodo-shot-windows-x64.exe --try
-```
+**SmartScreen will probably warn you.** The file is not code-signed yet. Releases are built by [GitHub Actions](.github/workflows/release.yml) from this source, with checksums in `SHA256SUMS.txt`. You can also [build it yourself](#build).
 
-> **SmartScreen note:** As an independent MIT project without a paid EV signing certificate yet, Windows SmartScreen may prompt on first launch. Every binary is compiled transparently on GitHub Actions from public source ([`release.yml`](.github/workflows/release.yml)) with published `SHA256SUMS.txt` — or build locally in ~20 seconds below.
+## Also in the box
 
----
+- `4×` magnifier with `#HEX` colour picker during capture (`C` copies the colour)
+- Pin a capture on top of other windows (`P`)
+- Copy text out of an image (right-click the shield, or `O`)
+- English, Tiếng Việt, 中文, 日本語
+- No account, no telemetry. Settings are a text file in `%APPDATA%\DahodoShot\settings.ini`
+- Rust, Direct2D and Win32. No Electron, no .NET
 
-## Comparison
+<div align="center"><img src="docs/images/settings.png" alt="Settings window: language, inline or window mode, start with Windows, storage" width="70%" /></div>
+
+## How it compares
 
 | | Snipping Tool | ShareX | Snipaste | **Dahodo Shot** |
-|---|:---:|:---:|:---:|:---:|
-| **Binary & Stack** | OS bundle | ~45 MB (.NET) | ~20 MB (Qt) | **`~1.2 MB` (1 `.exe`, Rust)** |
-| **Idle RAM** | ~50–90 MB | ~60–120 MB | ~35 MB | **`~13 MB`** |
-| **Win11 Live Acrylic + Direct2D** | Basic | WinForms | Custom | **Yes** |
-| **Instant In-Place Markup (No Window Jump)** | — | Optional | Yes | **Yes (Default + Windowed option)** |
-| **Auto Window + `4×` `#HEX` Loupe** | — | Yes | Yes | **Yes** |
-| **Freehand CAD Revision Cloud** | — | — | — | **Yes (`Freehand` & `Box`)** |
-| **1-Click Offline Auto-Redact** | — | — | — | **Yes (API keys, IPs, emails)** |
-| **Copy & Discard + Recycle Auto-Clean** | — | Manual | Optional | **Yes (Default)** |
-| **License & Privacy** | Closed | GPL | Closed | **MIT · 100% Offline** |
+|---|---|---|---|---|
+| Auto-mask emails and phone numbers | Yes | No | No | **Yes** |
+| Auto-mask API keys, tokens, IPs | No | No | No | **Yes** |
+| Screen recording, uploads, workflows | Recording | **Yes, all of them** | No | No |
+| License | Part of Windows | GPL-3.0 | Free for personal use | **MIT** |
 
----
+Checked in December 2026 against the [Snipping Tool](https://support.microsoft.com/en-us/windows/use-snipping-tool-to-capture-screenshots-00246869-1843-655f-f220-97299b865f6b), [ShareX](https://github.com/ShareX/ShareX) and [Snipaste](https://www.snipaste.com/) pages. "No" means those pages do not mention it. Corrections are welcome. If you need recording or uploads, use ShareX.
 
 ## Shortcuts
 
-<details>
-<summary><strong>Click to expand full keyboard &amp; mouse reference</strong></summary>
-
-| Shortcut | Action |
+| Key | Action |
 |---|---|
-| `PrtSc` / Custom Hotkey | Capture overlay (hover window + click = full window, drag = custom region) |
-| `C` / `Enter` *(in overlay)* | Copy pixel `#RRGGBB` under cursor · Capture full screen |
-| `A` `R` `C` `H` `T` `N` `D` `X` | Arrow · Shape · Cloud · Highlight · Text · Step ① · Pen · Mosaic Blur |
-| **Right-click** tool / placed shape | Open icon-only floating style capsule (`6 Arrows · 4 Shapes · Cloud`) |
-| **Right-click** color dot | Open 16.7M color picker for that palette slot |
-| **Shield button** / `Shift+X` | 1-click Offline Auto-Redact secrets *(right-click Shield for Offline OCR `O`)* |
-| Hold `Shift` | `45°` Arrow · `1:1` Square/Circle · **Smooth Pen Stabilizer** |
-| `K` | Crop frame inside Editor (`Ctrl+Z` restores full original image) |
-| `B` / `F` | Toggle Studio Backdrop Frame (`Raw` default) · Cycle aspect ratio |
-| `P` | Pin as floating Always-On-Top card (wheel zoom, `Ctrl+Wheel` opacity) |
-| `Enter` / Double-Click *(in-place)* | Copy &amp; discard immediately (right-click outside selection to cancel) |
-| `Ctrl+C` · `Ctrl+S` · `Ctrl+Shift+S` | Copy &amp; discard · Quick Save PNG · Save As... *(or right-click `Save`)* |
-| `Ctrl+Z` · `Ctrl+Y` · `Del` | Undo · Redo · Delete selected item |
+| `PrtSc` | Capture: click a window or drag a region |
+| `Shift+X` | Auto-Redact |
+| `A` `R` `C` `H` | Arrow, shape, revision cloud, highlighter |
+| `T` `N` `D` `X` | Note, step number, pen, mosaic |
+| `Enter` or `Ctrl+C` | Copy and close |
+| `Ctrl+S`, `Ctrl+Shift+S` | Save, save as |
+| `Ctrl+Z`, `Ctrl+Y`, `Del` | Undo, redo, delete selected |
+
+<details>
+<summary>More shortcuts</summary>
+
+| Key | Action |
+|---|---|
+| Right-click a tool or a placed shape | Change its style |
+| Right-click a colour | Pick any colour for that slot |
+| Hold `Shift` while drawing | 45° arrows, squares and circles, smoother pen |
+| `K` | Crop (window mode) |
+| `B`, `F` | Background frame, aspect ratio |
+| `P` | Pin on top (wheel to zoom, `Ctrl`+wheel for opacity) |
+| `C` during capture | Copy the colour under the cursor |
 
 </details>
 
----
+## Build
 
-## Build from Source
-
-Requires Rust `1.85+` (Edition `2024`) on Windows 10/11:
+Needs a recent stable Rust (edition 2024) on Windows 10 or 11:
 
 ```powershell
 git clone https://github.com/danghoangdong79/dahodo-shot.git
@@ -164,9 +125,6 @@ cargo build --release -p shot-win
 .\target\release\dahodo-shot.exe --try
 ```
 
-## Contributing & License
-
-100% offline, zero telemetry, plain-text config at `%APPDATA%\DahodoShot\settings.ini`.
-Contributions, bug reports, and translations are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+Bug reports, translations and patches are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 MIT © 2026 [Dong.DH (Dahodo)](https://dahodo.com)

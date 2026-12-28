@@ -565,6 +565,7 @@ fn select_region_inner(cap: &ScreenCapture, hold_on_confirm: bool) -> Option<Hel
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        crate::icon::forward_quit(&msg);
         if let Some(region) = state.result
             && hold_on_confirm
             && IsWindow(hwnd) != 0

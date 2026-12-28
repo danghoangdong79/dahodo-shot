@@ -1711,6 +1711,7 @@ fn run_settings_window_thread() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        crate::icon::forward_quit(&msg);
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
         }

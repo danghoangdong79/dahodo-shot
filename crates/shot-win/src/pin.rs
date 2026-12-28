@@ -119,6 +119,7 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        crate::icon::forward_quit(&msg);
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
         }

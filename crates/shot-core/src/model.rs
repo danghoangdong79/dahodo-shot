@@ -1178,6 +1178,27 @@ impl Document {
         true
     }
 
+    /// Swap in a source captured from a shifted region (in-place resize). History moves along with
+    /// it, so undoing never puts a mosaic back at the old coordinates and exposes what it hid.
+    pub fn rebase(&mut self, source: ImageBuf, dx: f32, dy: f32) {
+        self.source = source;
+        // Snapshots holding their own pixels (crops) belong to the previous region.
+        for stack in [&mut self.undo_stack, &mut self.redo_stack] {
+            if let Some(i) = stack.iter().rposition(|s| s.source.is_some()) {
+                stack.drain(..=i);
+            }
+        }
+        let history = self.undo_stack.iter_mut().chain(&mut self.redo_stack);
+        for anns in history
+            .map(|s| &mut s.annotations)
+            .chain([&mut self.annotations])
+        {
+            for ann in anns {
+                ann.translate(dx, dy);
+            }
+        }
+    }
+
     pub fn push(&mut self, ann: Annotation) {
         self.snapshot();
         self.annotations.push(ann);

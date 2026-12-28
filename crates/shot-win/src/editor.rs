@@ -9,9 +9,8 @@ use std::ffi::c_void;
 
 use shot_core::{
     Annotation, AppSettings, ArrowStyle, BackdropCache, CloudArcSize, CloudMode, Document,
-    HandleKind, ImageBuf, PointF, RectI, Rgba, ShapeStyle, TextNoteStyle, ToolKind,
-    default_arrow_ctrl, find_sensitive_regions, render_final_cached, save_png, smooth_polyline,
-    snap_angle_45, snap_square,
+    HandleKind, ImageBuf, PointF, RectI, Rgba, SensitiveKind, ShapeStyle, TextNoteStyle, ToolKind,
+    default_arrow_ctrl, render_final_cached, save_png, smooth_polyline, snap_angle_45, snap_square,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -46,7 +45,7 @@ use crate::d2d::{
     D2dColor, D2dRenderer, TextAlign, enable_win11_glass_backdrop, set_window_cloaked,
 };
 use crate::icon::{load_app_icon, render_text_pill_rgba, wide};
-use crate::ocr::{extract_text_native, extract_word_boxes_native};
+use crate::ocr::{extract_text_native, scan_sensitive};
 use crate::overlay::HeldOverlay;
 use crate::settings_win::{
     WM_APP_SETTINGS_CHANGED, open_settings_window, open_settings_window_topmost,
@@ -55,6 +54,19 @@ use crate::shell_dialogs::{cleanup_old_captures, pick_custom_color, pick_save_pn
 
 const WM_APP_OCR_DONE: u32 = WM_APP + 10;
 const WM_APP_REDACT_DONE: u32 = WM_APP + 11;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportKind {
+    Copy,
+    Pin,
+    Save,
+    SaveAs,
+}
+
+struct RedactDone {
+    scanned: ImageBuf,
+    res: Result<Vec<(SensitiveKind, RectI)>, String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PopupKind {
@@ -193,6 +205,9 @@ struct EditorState {
     hover_on_note: bool,
     scale: f32,
     busy_task: Option<&'static str>,
+    /// Auto-Redact is scanning; exporting now would leak what it is about to hide.
+    redact_running: bool,
+    pending_export: Option<ExportKind>,
     status_msg: Option<String>,
     pending_pin: Option<ImageBuf>,
     pending_pin_pos: Option<(i32, i32)>,
@@ -255,6 +270,8 @@ impl EditorState {
             hover_on_note: false,
             scale: 1.0,
             busy_task: None,
+            redact_running: false,
+            pending_export: None,
             status_msg: None,
             pending_pin: None,
             pending_pin_pos: None,
@@ -413,12 +430,7 @@ impl EditorState {
         let dy = (new_r.y - old_r.y) as f32;
         let cropped = inl.full_image.crop(new_r);
         inl.region = new_r;
-        self.doc.source = cropped;
-        if dx.abs() > 0.0 || dy.abs() > 0.0 {
-            for ann in &mut self.doc.annotations {
-                ann.translate(-dx, -dy);
-            }
-        }
+        self.doc.rebase(cropped, -dx, -dy);
         self.backdrop_cache = None;
         self.invalidate_doc();
         self.set_status(hwnd, format!("{} × {} px", new_r.w, new_r.h));
@@ -3193,7 +3205,28 @@ impl EditorState {
         );
     }
 
+    /// True when the export was queued until the running Auto-Redact scan has been applied.
+    fn wait_for_redact(&mut self, hwnd: HWND, kind: ExportKind) -> bool {
+        if self.redact_running {
+            self.pending_export = Some(kind);
+            self.request_repaint(hwnd);
+        }
+        self.redact_running
+    }
+
+    fn run_export(&mut self, hwnd: HWND, kind: ExportKind) {
+        match kind {
+            ExportKind::Copy => self.do_copy(hwnd),
+            ExportKind::Pin => self.do_pin(hwnd),
+            ExportKind::Save => self.do_save(hwnd),
+            ExportKind::SaveAs => self.do_save_as(hwnd),
+        }
+    }
+
     fn do_copy(&mut self, hwnd: HWND) {
+        if self.wait_for_redact(hwnd, ExportKind::Copy) {
+            return;
+        }
         self.commit_typing(hwnd);
         let final_img = self.render_export_image();
         match copy_image_to_clipboard(&final_img) {
@@ -3213,6 +3246,9 @@ impl EditorState {
     }
 
     fn do_pin(&mut self, hwnd: HWND) {
+        if self.wait_for_redact(hwnd, ExportKind::Pin) {
+            return;
+        }
         self.commit_typing(hwnd);
         let img = self.render_export_image();
         let _ = copy_image_to_clipboard(&img);
@@ -3225,6 +3261,9 @@ impl EditorState {
     }
 
     fn do_save(&mut self, hwnd: HWND) {
+        if self.wait_for_redact(hwnd, ExportKind::Save) {
+            return;
+        }
         self.commit_typing(hwnd);
         let final_img = self.render_export_image();
         let dir = self.settings.resolved_save_dir();
@@ -3248,6 +3287,9 @@ impl EditorState {
     }
 
     fn do_save_as(&mut self, hwnd: HWND) {
+        if self.wait_for_redact(hwnd, ExportKind::SaveAs) {
+            return;
+        }
         self.commit_typing(hwnd);
         let final_img = self.render_export_image();
         let default_dir = self.settings.resolved_save_dir();
@@ -3290,19 +3332,51 @@ impl EditorState {
         });
     }
 
+    fn finish_auto_redact(&mut self, hwnd: HWND, done: RedactDone) {
+        self.busy_task = None;
+        self.redact_running = false;
+        // Region resized or cropped meanwhile: these coordinates are stale, scan again.
+        if done.scanned.width != self.doc.source.width || done.scanned.data != self.doc.source.data
+        {
+            self.do_auto_redact_async(hwnd);
+            return;
+        }
+        // Only export when something was masked; otherwise let the user look first.
+        let export = self.pending_export.take();
+        let tr = self.settings.language.strings();
+        match done.res {
+            Ok(hits) if hits.is_empty() => self.set_status(hwnd, tr.status_redact_none),
+            Ok(hits) => {
+                let n = hits.len();
+                let masks = hits.into_iter().map(|(_, rect)| Annotation::Blur {
+                    rect,
+                    block_size: 15,
+                });
+                self.doc.push_batch(masks.collect());
+                self.invalidate_doc();
+                self.set_status(hwnd, format!("Mosaic: {n}"));
+                if let Some(kind) = export {
+                    self.run_export(hwnd, kind);
+                }
+            }
+            Err(_) => self.set_status(hwnd, tr.status_redact_failed),
+        }
+    }
+
     fn do_auto_redact_async(&mut self, hwnd: HWND) {
         if self.busy_task.is_some() {
             return;
         }
         self.busy_task = Some(self.settings.language.strings().status_redact_running);
+        self.redact_running = true;
         self.status_msg = None;
         self.request_repaint(hwnd);
 
         let img = self.doc.source.clone();
         let hwnd_raw = hwnd as isize;
         std::thread::spawn(move || {
-            let res = extract_word_boxes_native(&img);
-            let boxed = Box::into_raw(Box::new(res));
+            let res = scan_sensitive(&img);
+            let boxed = Box::into_raw(Box::new(RedactDone { scanned: img, res }));
             let ok =
                 unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_REDACT_DONE, 0, boxed as LPARAM) };
             if ok == 0 {
@@ -3392,6 +3466,7 @@ pub fn open_inline_overlay(
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
         }
+        crate::icon::forward_quit(&msg);
     }
 
     state.pending_pin.take().map(|img| {
@@ -3484,6 +3559,7 @@ pub fn open_editor(image: ImageBuf) -> Option<ImageBuf> {
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
         }
+        crate::icon::forward_quit(&msg);
 
         DeleteObject(dark_br);
         if !icon_big.is_null() {
@@ -3640,34 +3716,8 @@ unsafe extern "system" fn editor_wndproc(
                 0
             }
             WM_APP_REDACT_DONE => {
-                st.busy_task = None;
-                let tr = st.settings.language.strings();
-                let res = Box::from_raw(lparam as *mut Result<Vec<(String, RectI)>, String>);
-                match *res {
-                    Ok(words) => {
-                        let hits = find_sensitive_regions(
-                            &words,
-                            st.doc.source.width,
-                            st.doc.source.height,
-                        );
-                        if hits.is_empty() {
-                            st.set_status(hwnd, tr.status_redact_none);
-                        } else {
-                            let n = hits.len();
-                            let anns: Vec<Annotation> = hits
-                                .into_iter()
-                                .map(|(_, rect)| Annotation::Blur {
-                                    rect,
-                                    block_size: 15,
-                                })
-                                .collect();
-                            st.doc.push_batch(anns);
-                            st.invalidate_doc();
-                            st.set_status(hwnd, format!("Mosaic: {n}"));
-                        }
-                    }
-                    Err(_) => st.set_status(hwnd, tr.status_redact_failed),
-                }
+                let done = *Box::from_raw(lparam as *mut RedactDone);
+                st.finish_auto_redact(hwnd, done);
                 0
             }
             WM_MOUSEWHEEL => {
@@ -4539,6 +4589,64 @@ fn select_tool(st: &mut EditorState, hwnd: HWND, tool: ToolKind) {
 mod tests {
     use super::*;
     use shot_core::AspectPreset;
+
+    #[test]
+    fn export_waits_for_the_running_redact_scan() {
+        let none = std::ptr::null_mut();
+        let img = ImageBuf::new_solid(400, 300, Rgba::new(20, 20, 20, 255));
+        let mut st = EditorState::new(img.clone()).unwrap();
+        for (kind, call) in [
+            (ExportKind::Copy, EditorState::do_copy as fn(&mut _, _)),
+            (ExportKind::Pin, EditorState::do_pin),
+            (ExportKind::Save, EditorState::do_save),
+            (ExportKind::SaveAs, EditorState::do_save_as),
+        ] {
+            st.redact_running = true;
+            call(&mut st, none);
+            assert_eq!(st.pending_export, Some(kind));
+            assert!(st.pending_pin.is_none() && !st.closed);
+        }
+
+        // Nothing found: the queued export is dropped so the user can look first.
+        let done = RedactDone {
+            scanned: img.clone(),
+            res: Ok(vec![]),
+        };
+        st.finish_auto_redact(none, done);
+        assert_eq!((st.pending_export, st.redact_running), (None, false));
+
+        // A result for a region that has changed since is thrown away.
+        let rect = RectI {
+            x: 5,
+            y: 5,
+            w: 50,
+            h: 20,
+        };
+        let old = ImageBuf::new_solid(300, 300, Rgba::new(20, 20, 20, 255));
+        let done = |scanned| RedactDone {
+            scanned,
+            res: Ok(vec![(SensitiveKind::Email, rect)]),
+        };
+        st.finish_auto_redact(none, done(old));
+        assert!(st.doc.annotations.is_empty() && st.redact_running);
+        st.finish_auto_redact(none, done(img));
+        assert_eq!(st.doc.annotations.len(), 1);
+    }
+
+    #[test]
+    fn nested_loop_hands_quit_back_to_the_tray() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage;
+        std::thread::spawn(|| unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PostQuitMessage(0);
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            crate::icon::forward_quit(&msg);
+            // The outer loop must see it too (this would block forever otherwise).
+            assert_eq!(GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0), 0);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn drag_commit_creates_all_drag_tools() {

@@ -1,151 +1,157 @@
-//! Offline Windows native OCR (Windows.Media.Ocr) — zero bundled models, supports VN + EN.
-//! Provides both plain text extraction and per-word bounding boxes for 1-click Smart Auto-Redact.
+//! Offline text recognition through the OCR engine built into Windows (`Windows.Media.Ocr`).
+//! Called in-process: no helper process and no temporary image on disk.
 
-use std::os::windows::process::CommandExt;
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use shot_core::{ImageBuf, RectI, SensitiveKind, find_sensitive, normalized_crop, segment_text};
+use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+use windows::Media::Ocr::{OcrEngine, OcrResult};
+use windows::Security::Cryptography::CryptographicBuffer;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
-use shot_core::{ImageBuf, RectI, save_png};
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-static OCR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Enhance Dark-Mode screenshots (invert max-channel brightness + contrast stretch to crisp black
-/// text on white) so Windows.Media.Ocr reads syntax-highlighted dark IDEs accurately while keeping
-/// exact pixel coordinates untouched.
-fn prepare_ocr_image(img: &ImageBuf) -> ImageBuf {
-    let px = &img.data;
-    if px.len() < 4 {
-        return img.clone();
+/// Dark screenshots are inverted and stretched to dark-on-light, which OCR reads far better.
+fn prepare_ocr_image(img: &ImageBuf) -> Option<ImageBuf> {
+    let px = img.data.as_chunks::<4>().0;
+    if px.is_empty() {
+        return None;
     }
-    let total_px = px.len() / 4;
-    let step = (total_px / 4096).max(1);
-    let mut sum = 0u64;
-    let mut cnt = 0u64;
-    let mut i = 0usize;
-    while i < total_px {
-        let o = i * 4;
-        let luma = (px[o] as u64 * 299 + px[o + 1] as u64 * 587 + px[o + 2] as u64 * 114) / 1000;
-        sum += luma;
+    let step = (px.len() / 4096).max(1);
+    let (mut sum, mut cnt) = (0u64, 0u64);
+    for p in px.iter().step_by(step) {
+        sum += (p[0] as u64 * 299 + p[1] as u64 * 587 + p[2] as u64 * 114) / 1000;
         cnt += 1;
-        i += step;
     }
-    let avg_luma = sum.checked_div(cnt).unwrap_or(255);
-    if avg_luma >= 115 {
-        return img.clone();
+    if sum / cnt >= 115 {
+        return None;
     }
-
-    let mut out = Vec::with_capacity(px.len());
-    for chunk in px.as_chunks::<4>().0 {
-        // Max channel preserves full brightness of colored code tokens (red, green, cyan, violet)
-        let peak = chunk[0].max(chunk[1]).max(chunk[2]) as f32;
-        let norm = ((peak - 26.0) / 184.0).clamp(0.0, 1.0);
-        let inv = ((1.0_f32 - norm) * 255.0).round() as u8;
-        out.extend_from_slice(&[inv, inv, inv, 255]);
+    let mut out = Vec::with_capacity(img.data.len());
+    for p in px {
+        // The brightest channel keeps coloured code tokens as strong as white ones.
+        let peak = p[0].max(p[1]).max(p[2]) as f32;
+        let ink = 255 - (((peak - 26.0) / 184.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+        out.extend_from_slice(&[ink, ink, ink, 255]);
     }
-    ImageBuf::from_rgba(img.width, img.height, out)
+    Some(ImageBuf::from_rgba(img.width, img.height, out))
 }
 
-fn run_ocr_script(img: &ImageBuf, body: &str) -> Result<String, String> {
-    let seq = OCR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp =
-        std::env::temp_dir().join(format!("dahodo-shot-ocr-{}-{seq}.png", std::process::id()));
-    let prepared = prepare_ocr_image(img);
-    save_png(&prepared, &tmp)?;
+struct Reader {
+    engine: OcrEngine,
+    max_side: u32,
+}
 
-    let ps = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ImgPath = $env:DAHODO_OCR_IMG
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
-function Await($op, $type) {{
-    $t = $asTaskGeneric.MakeGenericMethod($type).Invoke($null, @($op))
-    $t.Wait() | Out-Null
-    return $t.Result
-}}
-[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
-[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null
-[Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime] | Out-Null
-$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImgPath)) ([Windows.Storage.StorageFile])
-$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-$dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if (-not $engine) {{ throw 'Windows OCR language pack unavailable' }}
-$res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-{body}
-"#
-    );
-
-    let out = Command::new("powershell.exe")
-        .env("DAHODO_OCR_IMG", &tmp)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &ps,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let _ = std::fs::remove_file(&tmp);
-
-    let out = out.map_err(|e| format!("OCR launch failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("OCR failed: {}", err.trim()));
+impl Reader {
+    fn new() -> Result<Self, String> {
+        // Worker threads start without an apartment; "already initialised" is fine.
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+            .map_err(|e| format!("Windows OCR unavailable: {e}"))?;
+        let max_side = OcrEngine::MaxImageDimension().unwrap_or(2600);
+        Ok(Self { engine, max_side })
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+
+    fn read(&self, img: &ImageBuf) -> windows::core::Result<OcrResult> {
+        let mut bgra = img.data.clone();
+        for p in bgra.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+        let buf = CryptographicBuffer::CreateFromByteArray(&bgra)?;
+        let bmp = SoftwareBitmap::CreateCopyFromBuffer(
+            &buf,
+            BitmapPixelFormat::Bgra8,
+            img.width as i32,
+            img.height as i32,
+        )?;
+        self.engine.RecognizeAsync(&bmp)?.get()
+    }
+
+    /// Tiles only when a capture is larger than the engine accepts.
+    fn tiles(&self, img: &ImageBuf) -> Vec<RectI> {
+        let side = self.max_side.max(400);
+        let step = side - 200;
+        let starts = |len: u32| {
+            let mut v = vec![0u32];
+            while v[v.len() - 1] + side < len {
+                v.push(v[v.len() - 1] + step);
+            }
+            v
+        };
+        let mut out = Vec::new();
+        for y in starts(img.height) {
+            for x in starts(img.width) {
+                out.push(RectI {
+                    x: x as i32,
+                    y: y as i32,
+                    w: side.min(img.width - x) as i32,
+                    h: side.min(img.height - y) as i32,
+                });
+            }
+        }
+        out
+    }
+
+    fn words(&self, img: &ImageBuf) -> Result<Vec<(String, RectI)>, String> {
+        let prepared = prepare_ocr_image(img);
+        let src = prepared.as_ref().unwrap_or(img);
+        let tiles = self.tiles(src);
+        let mut out = Vec::new();
+        for t in &tiles {
+            let res = if tiles.len() == 1 {
+                self.read(src)
+            } else {
+                self.read(&src.crop(*t))
+            };
+            let mut collect = || -> windows::core::Result<()> {
+                for line in res.clone()?.Lines()? {
+                    for w in line.Words()? {
+                        let r = w.BoundingRect()?;
+                        let rect = RectI {
+                            x: t.x + r.X.floor() as i32,
+                            y: t.y + r.Y.floor() as i32,
+                            w: r.Width.ceil() as i32,
+                            h: r.Height.ceil() as i32,
+                        };
+                        out.push((w.Text()?.to_string(), rect));
+                    }
+                }
+                Ok(())
+            };
+            collect().map_err(|e| format!("OCR failed: {e}"))?;
+        }
+        Ok(out)
+    }
 }
 
 pub fn extract_text_native(img: &ImageBuf) -> Result<String, String> {
-    let raw = run_ocr_script(
-        img,
-        r#"($res.Lines | ForEach-Object { $_.Text }) -join "`n""#,
-    )?;
-    Ok(raw.trim().to_string())
+    let reader = Reader::new()?;
+    let prepared = prepare_ocr_image(img);
+    let src = prepared.as_ref().unwrap_or(img);
+    let mut lines = Vec::new();
+    for t in reader.tiles(src) {
+        let mut collect = || -> windows::core::Result<()> {
+            for line in reader.read(&src.crop(t))?.Lines()? {
+                lines.push(line.Text()?.to_string());
+            }
+            Ok(())
+        };
+        collect().map_err(|e| format!("OCR failed: {e}"))?;
+    }
+    Ok(lines.join("\n").trim().to_string())
 }
 
-/// Extract every OCR word along with its pixel bounding box in source image coordinates.
-pub fn extract_word_boxes_native(img: &ImageBuf) -> Result<Vec<(String, RectI)>, String> {
-    let body = r#"
-foreach ($line in $res.Lines) {
-    foreach ($w in $line.Words) {
-        $r = $w.BoundingRect
-        $x = [int][Math]::Floor($r.X)
-        $y = [int][Math]::Floor($r.Y)
-        $rw = [int][Math]::Ceiling($r.Width)
-        $rh = [int][Math]::Ceiling($r.Height)
-        $txt = ($w.Text -replace "[\r\n\t]+", " ")
-        Write-Output "$x`t$y`t$rw`t$rh`t$txt"
-    }
-}
-"#;
-    let raw = run_ocr_script(img, body)?;
-    let mut boxes = Vec::new();
-    for line in raw.lines() {
-        let mut parts = line.splitn(5, '\t');
-        let (Some(xs), Some(ys), Some(ws), Some(hs), Some(txt)) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ) else {
-            continue;
-        };
-        if let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
-            xs.trim().parse::<i32>(),
-            ys.trim().parse::<i32>(),
-            ws.trim().parse::<i32>(),
-            hs.trim().parse::<i32>(),
-        ) {
-            boxes.push((txt.trim().to_string(), RectI { x, y, w, h }));
-        }
-    }
-    Ok(boxes)
+/// Every sensitive item in the image, as rectangles ready to be masked.
+pub fn scan_sensitive(img: &ImageBuf) -> Result<Vec<(SensitiveKind, RectI)>, String> {
+    let reader = Reader::new()?;
+    let words = reader.words(img)?;
+    let runs = segment_text(img);
+    Ok(find_sensitive(
+        &words,
+        &runs,
+        img.width,
+        img.height,
+        |rect, text_h| {
+            reader
+                .read(&normalized_crop(img, rect, text_h))
+                .and_then(|r| r.Text())
+                .map(|t| t.to_string().split_whitespace().collect())
+                .unwrap_or_default()
+        },
+    ))
 }

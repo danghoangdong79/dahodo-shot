@@ -12,10 +12,19 @@ use windows_sys::Win32::Graphics::Gdi::{
     FW_SEMIBOLD, GetDC, HFONT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW,
+    CreateIconFromResourceEx, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MSG,
+    PostQuitMessage, WM_QUIT,
 };
 
 const SHOT_ICO: &[u8] = include_bytes!("../../../assets/shot.ico");
+
+/// Window loops run nested inside the tray loop. If one of them receives `WM_QUIT` it must hand it
+/// back, otherwise the tray host keeps running invisibly after "Quit".
+pub fn forward_quit(msg: &MSG) {
+    if msg.message == WM_QUIT {
+        unsafe { PostQuitMessage(msg.wParam as i32) };
+    }
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
