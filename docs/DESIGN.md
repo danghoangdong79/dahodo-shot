@@ -8,7 +8,7 @@ A fast, zero-bloat, 100% native Rust screenshot capture, annotation, privacy red
 2. **4K DPI-native from line 1:** Runs in `PerMonitorV2` DPI awareness; captures 1:1 physical pixels without Windows bitmap scaling blur.
 3. **Zero CPU at idle:** Sleeps in the Win32 message loop (`GetMessageW`) while waiting in the system tray.
 4. **Core logic stays platform-free:** Document state, undo/redo, pixel redaction, vector annotation rendering, and studio backdrop compositing live in `crates/shot-core` with deterministic unit tests.
-5. **Safe to try:** `--try` runs a single capture-and-edit flow without modifying startup or hijacking `PrtSc`. Default tray hotkey is `Alt+Shift+S`.
+5. **Safe to try:** `--try` runs a single capture-and-edit flow without modifying startup or hijacking `PrtSc`. In normal mode the app listens for `PrtSc` (can be turned off in Settings) and `Alt+Shift+S`.
 
 ## Crates
 
