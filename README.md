@@ -75,11 +75,13 @@ It looks for API keys and tokens (`sk-`, `ghp_`, `AKIA`, JWT and other long rand
 - **It re-reads what OCR skips.** Windows OCR often drops long random strings, which is what a key looks like. The app finds text from the pixels first, then reads each unspaced string in short pieces.
 - **The mosaic cannot be averaged back into text.** On a plain background, blocks use only the background colour and fixed noise. Elsewhere they borrow the rough colours of a larger area, never the average of the characters under them.
 - **Copy waits for the scan.** Pressing `Enter` early does not export an unmasked image.
+- **Sizes and material codes normally stay readable.** `L3100*W600*H850mm` or `MFC-AC-4041-ST9-18mm` looks a lot like a key, so the app checks for that shape first.
+- **Masked something you need?** Click that mask and press `Del`. The others stay. `Ctrl+Z` right after the scan removes all of them.
 
 > [!IMPORTANT]
 > Auto-Redact is a helper, not a guarantee. **Always look at the image before you send it**, and cover anything it missed with the mosaic tool (`X`).
 
-How often does it miss? On a synthetic set (7 kinds of secret, 4 fonts, 4 sizes, light and dark, 224 lines) it masked 216. All 8 misses were AWS secret keys set in bold Courier. It also masked 1 of 256 harmless lines by mistake. On a second set, with Vietnamese phone numbers, amounts and dates, it missed 4 of 352 and masked 4 of 384 by mistake. Your screens will differ. Run it yourself with [`tests/redact_bench.py`](tests/redact_bench.py), and please [open an issue](https://github.com/danghoangdong79/dahodo-shot/issues) with a made-up sample if something slips through.
+How often does it miss? On a synthetic set (7 kinds of secret, 4 fonts, 4 sizes, light and dark, 224 lines) it masked 216. All 8 misses were AWS secret keys set in bold Courier. It also masked 1 of 256 harmless lines by mistake. On a second set, with Vietnamese phone numbers, amounts and dates, it missed 4 of 352 and masked 4 of 384 by mistake. On 960 made-up lines of sizes and material codes, as in a bill of quantities, it masked 13 by mistake. Your screens will differ. Run it yourself with [`redact_bench.py`](tests/redact_bench.py) and [`size_bench.py`](tests/size_bench.py), and please [open an issue](https://github.com/danghoangdong79/dahodo-shot/issues) with a made-up sample if something slips through.
 
 ## Install
 
