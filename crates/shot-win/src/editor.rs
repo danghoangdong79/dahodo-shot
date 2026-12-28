@@ -8,9 +8,10 @@
 use std::ffi::c_void;
 
 use shot_core::{
-    Annotation, AppSettings, ArrowStyle, BackdropCache, CloudArcSize, CloudMode, Document,
-    HandleKind, ImageBuf, PointF, RectI, Rgba, SensitiveKind, ShapeStyle, TextNoteStyle, ToolKind,
-    default_arrow_ctrl, render_final_cached, save_png, smooth_polyline, snap_angle_45, snap_square,
+    Annotation, AppSettings, ArrowStyle, BackdropCache, CloudArcSize, CloudMode, CloudShape,
+    Document, Edge, HandleKind, ImageBuf, PointF, RectI, Rgba, SensitiveKind, ShapeStyle,
+    TextNoteStyle, ToolKind, default_arrow_ctrl, note_radius, read_cloud_gesture,
+    render_final_cached, save_png, smooth_polyline, snap_angle_45, snap_square,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -19,7 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN,
     VK_SHIFT,
@@ -73,6 +74,7 @@ enum PopupKind {
     Arrow,
     Shape,
     Cloud,
+    Text,
     Privacy,
 }
 
@@ -101,6 +103,10 @@ enum BtnAction {
     SetShapeStyle(ShapeStyle),
     SetCloudMode(CloudMode),
     SetCloudArc(CloudArcSize),
+    ToggleCloudNote,
+    /// Percent of the automatic note size
+    SetTextSize(u32),
+    SetNoteStyle(TextNoteStyle),
     AutoRedact,
     RunOcr,
 }
@@ -115,6 +121,9 @@ struct HitBtn {
     tooltip: &'static str,
 }
 
+/// Note sizes offered in the text popover, in percent of the automatic size.
+const TEXT_SIZES: [(u32, &str); 4] = [(80, "S"), (100, "M"), (140, "L"), (190, "XL")];
+
 #[derive(Clone, Debug)]
 struct TypingState {
     pos: PointF,
@@ -122,6 +131,10 @@ struct TypingState {
     font_px: i32,
     color: Rgba,
     style: TextNoteStyle,
+    /// Cloud this note belongs to (0 = none)
+    link: u32,
+    /// Opened by itself after a cloud: stays out of the way until something is typed
+    offered: bool,
     original_ann: Option<(usize, Annotation)>,
 }
 
@@ -185,7 +198,6 @@ struct EditorState {
     pen_smoothed: bool,
     pen_smooth_pos: PointF,
     typing: Option<TypingState>,
-    default_font_px: i32,
     backdrop_cache: Option<BackdropCache>,
     cached_final: Option<ImageBuf>,
     bitmap_dirty: bool,
@@ -218,20 +230,45 @@ fn is_shift_down() -> bool {
     unsafe { (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 }
 }
 
+/// Scale of the screen under `pt` (1.0 = 96 DPI).
+fn monitor_scale(pt: POINT) -> f32 {
+    let (mut dx, mut dy) = (96u32, 96u32);
+    unsafe {
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    }
+    dx as f32 / 96.0
+}
+
+/// Render (again) the text pixels of a note. Does nothing for other annotations.
+fn refresh_note(ann: &mut Annotation, source: &ImageBuf) {
+    let area = ann.bounds();
+    if let Annotation::Text {
+        text,
+        color,
+        font_px,
+        style,
+        pill_w,
+        pill_h,
+        pill_rgba,
+        ..
+    } = ann
+    {
+        *style = style.resolve(source.is_light_area(area));
+        (*pill_w, *pill_h, *pill_rgba) =
+            render_text_pill_rgba(text, *color, *font_px, *style, source.is_light_area(area));
+    }
+}
+
 impl EditorState {
     fn new(image: ImageBuf) -> Result<Self, String> {
         let d2d = D2dRenderer::new()?;
         let settings = AppSettings::load();
         let mut doc = Document::new(image);
-        let long_edge = doc.source.width.max(doc.source.height) as f32;
-        doc.beautify.padding = (long_edge * 0.055).round().clamp(36.0, 110.0) as u32;
-        doc.beautify.preset = settings.default_frame;
         doc.beautify.enabled = settings.frame_enabled;
-        doc.beautify.radius = settings.corner_radius;
         doc.annotation_shadow = settings.annotation_shadow;
-        let default_font_px = (long_edge * 0.020).clamp(18.0, 38.0).round() as i32;
 
-        Ok(Self {
+        let mut st = Self {
             d2d,
             settings,
             doc,
@@ -250,7 +287,6 @@ impl EditorState {
             pen_smoothed: false,
             pen_smooth_pos: PointF::new(0.0, 0.0),
             typing: None,
-            default_font_px,
             backdrop_cache: None,
             cached_final: None,
             bitmap_dirty: true,
@@ -276,7 +312,42 @@ impl EditorState {
             pending_pin: None,
             pending_pin_pos: None,
             closed: false,
-        })
+        };
+        st.set_mark_scale(1.0);
+        Ok(st)
+    }
+
+    /// Size every mark, note and frame for the screen the pixels came from.
+    fn set_mark_scale(&mut self, k: f32) {
+        self.doc.mark_scale = k.clamp(1.0, 4.0);
+        let k = self.doc.mark_scale;
+        self.doc.beautify.padding =
+            ((self.long_edge_logical() * 0.055).clamp(36.0, 72.0) * k) as u32;
+        self.doc.beautify.shadow_blur = (24.0 * k) as u32;
+        self.sync_frame();
+    }
+
+    fn sync_frame(&mut self) {
+        let light = self.doc.source.is_light();
+        self.doc.beautify.preset = self.settings.default_frame.resolve(light);
+        self.doc.beautify.radius = self.settings.corner_radius * self.doc.mark_scale;
+    }
+
+    fn long_edge_logical(&self) -> f32 {
+        self.doc.source.width.max(self.doc.source.height) as f32 / self.doc.mark_scale
+    }
+
+    /// Automatic note size for this capture: readable next to normal UI text, larger on big ones.
+    fn auto_font_px(&self) -> f32 {
+        (self.long_edge_logical() * 0.020).clamp(16.0, 26.0) * self.doc.mark_scale
+    }
+
+    fn note_font_px(&self) -> i32 {
+        (self.auto_font_px() * self.settings.text_scale as f32 / 100.0).round() as i32
+    }
+
+    fn step_radius(&self) -> f32 {
+        (self.long_edge_logical() * 0.013).clamp(12.0, 19.0) * self.doc.mark_scale
     }
 
     fn new_inline(cap: &ScreenCapture, region: RectI) -> Result<Self, String> {
@@ -299,6 +370,11 @@ impl EditorState {
             dock_rect: (0.0, 0.0, 0.0, 0.0),
             mon_bounds: (0.0, 0.0, full_w, full_h),
         });
+        let center = POINT {
+            x: cap.origin_x + region.x + region.w / 2,
+            y: cap.origin_y + region.y + region.h / 2,
+        };
+        st.set_mark_scale(monitor_scale(center));
         Ok(st)
     }
 
@@ -439,6 +515,7 @@ impl EditorState {
     fn render_export_image(&mut self) -> ImageBuf {
         if self.is_inline() && self.settings.frame_enabled {
             let prev = self.doc.beautify.enabled;
+            self.sync_frame();
             self.doc.beautify.enabled = true;
             let mut tmp_cache = None;
             let out = render_final_cached(&self.doc, &mut tmp_cache);
@@ -456,9 +533,178 @@ impl EditorState {
     }
 
     fn base_stroke_px(&self) -> f32 {
-        let base =
-            ((self.doc.source.width.max(self.doc.source.height) as f32) * 0.0046).clamp(3.0, 7.2);
-        (base * self.settings.stroke_size.multiplier()).clamp(2.2, 11.0)
+        let base = (self.long_edge_logical() * 0.0032).clamp(2.9, 4.6);
+        base * self.settings.stroke_size.multiplier() * self.doc.mark_scale
+    }
+
+    /// Everything a cloud drag means so far, shared by the live preview and the final mark.
+    fn cloud_gesture(&self) -> CloudShape {
+        let k = self.doc.mark_scale;
+        let mode = match self.settings.cloud_mode {
+            CloudMode::Auto if is_shift_down() => CloudMode::Box,
+            m => m,
+        };
+        read_cloud_gesture(
+            &self.pen_points,
+            self.drag_start,
+            self.drag_cur,
+            mode,
+            26.0 * k,
+        )
+    }
+
+    /// Best place near a cloud for the note that explains it: close by, inside the picture, and off
+    /// text, drawing lines and other marks. None when the cloud leaves no room at all.
+    fn note_spot(&self, cloud: (f32, f32, f32, f32), size: (f32, f32)) -> Option<PointF> {
+        let k = self.doc.mark_scale;
+        let (iw, ih) = (self.doc.source.width as f32, self.doc.source.height as f32);
+        let (x, y, w, h) = cloud;
+        let ((nw, nh), margin) = (size, 6.0 * k);
+        let mut best: Option<(f32, PointF)> = None;
+        for step in 0..7 {
+            let gap = (30.0 + step as f32 * 26.0) * k;
+            let (mid_x, mid_y) = (x + w * 0.5 - nw * 0.5, y + h * 0.5 - nh * 0.5);
+            let spots = [
+                (x + w * 0.62, y + h + gap),
+                (mid_x, y + h + gap),
+                (x + w * 0.38 - nw, y + h + gap),
+                (x + w * 0.62, y - gap - nh),
+                (mid_x, y - gap - nh),
+                (x + w * 0.38 - nw, y - gap - nh),
+                (x + w + gap, mid_y),
+                (x - gap - nw, mid_y),
+            ];
+            for (nx, ny) in spots {
+                if nx < margin || ny < margin || nx + nw > iw - margin || ny + nh > ih - margin {
+                    continue;
+                }
+                let covers = self.doc.annotations.iter().any(|a| {
+                    let (ax, ay, aw, ah) = a.bounds();
+                    ax < nx + nw && ax + aw > nx && ay < ny + nh && ay + ah > ny
+                });
+                let cost = self.doc.source.busyness((nx, ny, nw, nh)) * 8.0
+                    + if covers { 2.0 } else { 0.0 }
+                    + step as f32 * 0.14;
+                if best.is_none_or(|(c, _)| cost < c) {
+                    best = Some((cost, PointF::new(nx, ny)));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// Open a note box tied to the cloud at `idx`. `offered` boxes vanish unless something is typed.
+    fn begin_cloud_note(&mut self, idx: usize, offered: bool) -> bool {
+        let Some(cloud) = self.doc.annotations.get(idx) else {
+            return false;
+        };
+        let (Some(link), bounds) = (cloud.cloud_id(), cloud.bounds()) else {
+            return false;
+        };
+        let taken = self
+            .doc
+            .annotations
+            .iter()
+            .any(|a| matches!(a, Annotation::Text { link: l, .. } if *l == link));
+        let font = self.note_font_px() as f32;
+        let spot = self.note_spot(bounds, (font * 11.0, font * 2.4));
+        let Some(pos) = spot.filter(|_| link != 0 && !taken) else {
+            return false;
+        };
+        let color = match cloud {
+            Annotation::Cloud { color, .. } | Annotation::CloudFreehand { color, .. } => *color,
+            _ => self.current_color(),
+        };
+        self.typing = Some(TypingState {
+            pos,
+            text: String::new(),
+            font_px: self.note_font_px(),
+            color,
+            style: self.settings.text_style,
+            link,
+            offered,
+            original_ann: None,
+        });
+        true
+    }
+
+    /// True while an offered note box is still empty: keys and handles act as if it was not there.
+    fn offer_pending(&self) -> bool {
+        self.typing
+            .as_ref()
+            .is_some_and(|t| t.offered && t.text.is_empty())
+    }
+
+    /// Halo or shadow for a mark being dragged, in window pixels.
+    fn live_edge(&self, bounds: (f32, f32, f32, f32)) -> Edge {
+        match self.doc.edge_for(bounds) {
+            Edge::Halo(k) => Edge::Halo(k * self.canvas_ratio),
+            Edge::Shadow(k) => Edge::Shadow(k * self.canvas_ratio),
+            Edge::None => Edge::None,
+        }
+    }
+
+    /// A new cloud note grows while it is typed. Move it only when it would leave the picture or
+    /// run over its own cloud, so it does not jump around under the reader's eyes.
+    fn settle_note(&mut self) {
+        let Some(ts) = self
+            .typing
+            .as_ref()
+            .filter(|t| t.link != 0 && t.original_ann.is_none() && !t.text.is_empty())
+        else {
+            return;
+        };
+        let Some(cloud) = self.doc.find_cloud(ts.link).map(|c| c.bounds()) else {
+            return;
+        };
+        let style = ts.style.resolve(true);
+        let (w, h, _) = render_text_pill_rgba(&ts.text, ts.color, ts.font_px, style, true);
+        let (w, h) = (w as f32, h as f32);
+        let (p, (cx, cy, cw, ch)) = (ts.pos, cloud);
+        let inside =
+            p.x + w <= self.doc.source.width as f32 && p.y + h <= self.doc.source.height as f32;
+        // Leave room for the puffs and a visible arrow.
+        let gap = 18.0 * self.doc.mark_scale;
+        let on_cloud =
+            p.x < cx + cw + gap && p.x + w > cx - gap && p.y < cy + ch + gap && p.y + h > cy - gap;
+        if inside && !on_cloud {
+            return;
+        }
+        if let Some(spot) = self.note_spot(cloud, (w, h))
+            && let Some(ref mut ts) = self.typing
+        {
+            ts.pos = spot;
+        }
+    }
+
+    /// Keep a note of `w` x `h` inside the picture.
+    fn keep_inside(&self, pos: PointF, w: u32, h: u32) -> PointF {
+        let pad = 5.0 * self.doc.mark_scale;
+        let fit = |v: f32, size: u32, max: u32| v.min(max as f32 - size as f32 - pad).max(0.0);
+        PointF::new(
+            fit(pos.x, w, self.doc.source.width),
+            fit(pos.y, h, self.doc.source.height),
+        )
+    }
+
+    fn remember_text_size(&mut self, font_px: i32) {
+        if font_px == self.note_font_px() {
+            return;
+        }
+        let pct = (font_px as f32 / self.auto_font_px() * 100.0).round() as u32;
+        let pct = pct.clamp(60, 300);
+        if pct != self.settings.text_scale {
+            self.settings.text_scale = pct;
+            self.settings.save();
+        }
+    }
+
+    /// One wheel notch: about 8 percent, so it feels the same at every size.
+    fn wheel_font(&self, font_px: i32, up: bool) -> i32 {
+        let step = ((font_px as f32 * 0.08).round() as i32).max(1);
+        let next = if up { font_px + step } else { font_px - step };
+        let auto = self.auto_font_px();
+        next.clamp((auto * 0.6).ceil() as i32, (auto * 3.0) as i32)
     }
 
     fn hit_pad_src(&self) -> f32 {
@@ -493,7 +739,8 @@ impl EditorState {
             ToolKind::Arrow => snap_angle_45(self.drag_start, pt),
             ToolKind::Rect | ToolKind::Cloud => snap_square(self.drag_start, pt),
             ToolKind::Highlight => {
-                let h = ((self.doc.source.height as f32) * 0.026).clamp(18.0, 42.0);
+                let k = self.doc.mark_scale;
+                let h = (self.doc.source.height as f32 / k * 0.026).clamp(18.0, 30.0) * k;
                 let dy = if pt.y >= self.drag_start.y { h } else { -h };
                 PointF::new(pt.x, self.drag_start.y + dy)
             }
@@ -506,20 +753,32 @@ impl EditorState {
     }
 
     fn commit_typing(&mut self, hwnd: HWND) {
+        self.settle_note();
         if let Some(ts) = self.typing.take() {
             let trimmed = ts.text.trim();
             if !trimmed.is_empty() {
-                let (pw, ph, rgba) = render_text_pill_rgba(trimmed, ts.color, ts.font_px, ts.style);
-                let ann = Annotation::Text {
+                let mut ann = Annotation::Text {
                     pos: ts.pos,
                     text: trimmed.to_string(),
                     color: ts.color,
                     font_px: ts.font_px,
                     style: ts.style,
-                    pill_w: pw,
-                    pill_h: ph,
-                    pill_rgba: rgba,
+                    link: ts.link,
+                    pill_w: ts.font_px as u32 * 4,
+                    pill_h: ts.font_px as u32 * 2,
+                    pill_rgba: Vec::new(),
                 };
+                refresh_note(&mut ann, &self.doc.source);
+                if let Annotation::Text {
+                    pos,
+                    pill_w,
+                    pill_h,
+                    ..
+                } = &mut ann
+                {
+                    *pos = self.keep_inside(*pos, *pill_w, *pill_h);
+                }
+                self.remember_text_size(ts.font_px);
                 if let Some((idx, _)) = ts.original_ann {
                     let insert_at = idx.min(self.doc.annotations.len());
                     self.doc.annotations.insert(insert_at, ann);
@@ -557,6 +816,7 @@ impl EditorState {
             color,
             font_px,
             style,
+            link,
             ..
         }) = self.doc.annotations.get(idx).cloned()
         {
@@ -568,6 +828,8 @@ impl EditorState {
                 font_px,
                 color,
                 style,
+                link,
+                offered: false,
                 original_ann: Some((idx, old_ann)),
             });
             self.selected_idx = None;
@@ -588,58 +850,61 @@ impl EditorState {
             return;
         }
         self.doc.snapshot();
-        if let Some(ann) = self.doc.annotations.get_mut(idx) {
-            if let Annotation::Text {
-                text,
-                color,
-                font_px,
-                style,
-                pill_w,
-                pill_h,
-                pill_rgba,
-                ..
-            } = ann
-            {
-                *color = new_col;
-                let (pw, ph, rgba) = render_text_pill_rgba(text, new_col, *font_px, *style);
-                *pill_w = pw;
-                *pill_h = ph;
-                *pill_rgba = rgba;
-            } else {
+        // A cloud and its note keep one colour.
+        let link = self.doc.annotations[idx].cloud_id().unwrap_or(0);
+        for (i, ann) in self.doc.annotations.iter_mut().enumerate() {
+            let linked = matches!(ann, Annotation::Text { link: l, .. } if link != 0 && *l == link);
+            if i == idx || linked {
                 ann.set_color(new_col);
+                refresh_note(ann, &self.doc.source);
             }
-            self.invalidate_doc();
-            self.request_repaint(hwnd);
         }
+        self.invalidate_doc();
+        self.request_repaint(hwnd);
     }
 
     fn restyle_selected_text(&mut self, hwnd: HWND, new_style: TextNoteStyle) {
         if let Some(ref mut ts) = self.typing {
             ts.style = new_style;
-            self.request_repaint(hwnd);
-            return;
-        }
-        let Some(idx) = self.selected_idx else {
-            return;
-        };
-        if let Some(Annotation::Text {
-            text,
-            color,
-            font_px,
-            style,
-            pill_w,
-            pill_h,
-            pill_rgba,
-            ..
-        }) = self.doc.annotations.get_mut(idx)
+        } else if let Some(ann) = self
+            .selected_idx
+            .and_then(|i| self.doc.annotations.get_mut(i))
+            && let Annotation::Text { style, .. } = ann
         {
             *style = new_style;
-            let (pw, ph, rgba) = render_text_pill_rgba(text, *color, *font_px, new_style);
-            *pill_w = pw;
-            *pill_h = ph;
-            *pill_rgba = rgba;
+            refresh_note(ann, &self.doc.source);
             self.invalidate_doc();
-            self.request_repaint(hwnd);
+        }
+        self.request_repaint(hwnd);
+    }
+
+    fn apply_note_style(&mut self, hwnd: HWND, style: TextNoteStyle) {
+        self.settings.text_style = style;
+        self.settings.save();
+        self.restyle_selected_text(hwnd, style);
+    }
+
+    fn apply_text_size(&mut self, hwnd: HWND, percent: u32) {
+        self.settings.text_scale = percent;
+        self.settings.save();
+        let px = self.note_font_px();
+        if let Some(ref mut ts) = self.typing {
+            ts.font_px = px;
+        } else {
+            self.set_selected_font(px);
+        }
+        self.request_repaint(hwnd);
+    }
+
+    fn set_selected_font(&mut self, px: i32) {
+        if let Some(ann) = self
+            .selected_idx
+            .and_then(|i| self.doc.annotations.get_mut(i))
+            && let Annotation::Text { font_px, .. } = ann
+        {
+            *font_px = px;
+            refresh_note(ann, &self.doc.source);
+            self.invalidate_doc();
         }
     }
 
@@ -691,6 +956,7 @@ impl EditorState {
         self.settings.save();
         let tr = self.settings.language.strings();
         let lbl = match mode {
+            CloudMode::Auto => tr.opt_auto,
             CloudMode::Freehand => tr.mode_freehand,
             CloudMode::Box => tr.mode_box,
         };
@@ -719,6 +985,12 @@ impl EditorState {
         self.set_status(hwnd, format!("{}: {lbl}", tr.row_cloud_puff));
     }
 
+    fn toggle_cloud_note(&mut self, hwnd: HWND) {
+        self.settings.cloud_note = !self.settings.cloud_note;
+        self.settings.save();
+        self.request_repaint(hwnd);
+    }
+
     fn reload_settings_live(&mut self, hwnd: HWND) {
         let next = AppSettings::load();
         let text_changed = next.text_style != self.settings.text_style;
@@ -732,8 +1004,7 @@ impl EditorState {
         } else {
             self.settings.frame_enabled
         };
-        self.doc.beautify.preset = self.settings.default_frame;
-        self.doc.beautify.radius = self.settings.corner_radius;
+        self.sync_frame();
         self.doc.annotation_shadow = self.settings.annotation_shadow;
 
         if text_changed {
@@ -775,33 +1046,16 @@ impl EditorState {
         self.request_repaint(hwnd);
     }
 
-    fn resize_selected_text(&mut self, hwnd: HWND, delta_px: i32) {
-        let Some(idx) = self.selected_idx else {
+    fn resize_selected_text(&mut self, hwnd: HWND, up: bool) {
+        let Some(Annotation::Text { font_px, .. }) =
+            self.selected_idx.and_then(|i| self.doc.annotations.get(i))
+        else {
             return;
         };
-        if let Some(Annotation::Text {
-            text,
-            color,
-            font_px,
-            style,
-            pill_w,
-            pill_h,
-            pill_rgba,
-            ..
-        }) = self.doc.annotations.get_mut(idx)
-        {
-            let next = (*font_px + delta_px).clamp(14, 58);
-            if next != *font_px {
-                *font_px = next;
-                self.default_font_px = next;
-                let (pw, ph, rgba) = render_text_pill_rgba(text, *color, next, *style);
-                *pill_w = pw;
-                *pill_h = ph;
-                *pill_rgba = rgba;
-                self.invalidate_doc();
-                self.request_repaint(hwnd);
-            }
-        }
+        let next = self.wheel_font(*font_px, up);
+        self.set_selected_font(next);
+        self.remember_text_size(next);
+        self.request_repaint(hwnd);
     }
 
     fn build_preview(&self) -> Option<Annotation> {
@@ -833,33 +1087,30 @@ impl EditorState {
                     self.drag_cur.y as i32,
                 ),
                 color: self.current_color(),
-                thickness: (thick * 0.78).max(2.4),
+                thickness: thick * 0.78,
                 style: self.settings.shape_style,
             }),
             ToolKind::Cloud => {
-                if self.settings.cloud_mode == CloudMode::Freehand {
-                    if self.pen_points.len() < 3 {
-                        return None;
-                    }
-                    Some(Annotation::CloudFreehand {
-                        points: self.pen_points.clone(),
-                        color: self.current_color(),
-                        thickness: (thick * 0.78).max(2.4),
-                        arc_size: self.settings.cloud_arc,
-                    })
-                } else {
-                    Some(Annotation::Cloud {
-                        rect: RectI::from_points(
-                            self.drag_start.x as i32,
-                            self.drag_start.y as i32,
-                            self.drag_cur.x as i32,
-                            self.drag_cur.y as i32,
-                        ),
-                        color: self.current_color(),
-                        thickness: (thick * 0.78).max(2.4),
-                        arc_size: self.settings.cloud_arc,
-                    })
-                }
+                let id = self.doc.next_cloud_id();
+                let color = self.current_color();
+                let thickness = thick * 0.78;
+                let arc_size = self.settings.cloud_arc;
+                Some(match self.cloud_gesture() {
+                    CloudShape::Box(rect) => Annotation::Cloud {
+                        id,
+                        rect,
+                        color,
+                        thickness,
+                        arc_size,
+                    },
+                    CloudShape::Loop(points) => Annotation::CloudFreehand {
+                        id,
+                        points,
+                        color,
+                        thickness,
+                        arc_size,
+                    },
+                })
             }
             ToolKind::Pen => {
                 if self.pen_points.len() < 2 {
@@ -873,7 +1124,7 @@ impl EditorState {
                 Some(Annotation::Pen {
                     points: pts,
                     color: self.current_color(),
-                    thickness: (thick * 0.88).max(2.8),
+                    thickness: thick * 0.88,
                 })
             }
             ToolKind::Blur => Some(Annotation::Blur {
@@ -948,6 +1199,7 @@ impl EditorState {
     }
 
     fn render_frame(&mut self, hwnd: HWND, cw: i32, ch: i32) {
+        self.settle_note();
         if self.is_inline() {
             self.render_inline_frame(hwnd, cw, ch);
             return;
@@ -1004,7 +1256,7 @@ impl EditorState {
         }
 
         // 4. Interactive Direct-Manipulation Handles on selected annotation
-        if !self.drawing && !self.crop_mode && self.typing.is_none() {
+        if !self.drawing && !self.crop_mode && (self.typing.is_none() || self.offer_pending()) {
             self.draw_selection_handles_gpu();
         }
 
@@ -1200,7 +1452,7 @@ impl EditorState {
         }
 
         // 5. Interactive annotation handles (Arrow endpoints/curve midpoint, Rect corners, Delete ×)
-        if active_rh.is_none() && !self.drawing && self.typing.is_none() {
+        if active_rh.is_none() && !self.drawing && (self.typing.is_none() || self.offer_pending()) {
             self.draw_selection_handles_gpu();
         }
 
@@ -1351,7 +1603,10 @@ impl EditorState {
         let mut x = start_x + pad_in;
         for tool in ToolKind::ALL {
             let active = self.tool == tool;
-            let has_menu = matches!(tool, ToolKind::Arrow | ToolKind::Rect | ToolKind::Cloud);
+            let has_menu = matches!(
+                tool,
+                ToolKind::Arrow | ToolKind::Rect | ToolKind::Cloud | ToolKind::Text
+            );
             let idx = self.buttons.len();
             let hovered = self.hover_btn == Some(idx);
             self.buttons.push(HitBtn {
@@ -1761,6 +2016,15 @@ impl EditorState {
         }
     }
 
+    fn typing_hint(&self, ts: &TypingState) -> String {
+        let tr = self.settings.language.strings();
+        if self.offer_pending() {
+            return tr.hud_cloud_note.to_string();
+        }
+        let size = (ts.font_px as f32 / self.doc.mark_scale).round();
+        format!("{size}px  ·  {}", tr.hud_typing_hint)
+    }
+
     fn draw_inline_toast_gpu(&mut self, mon: (f32, f32, f32, f32)) {
         let Some(ref inl) = self.inline else {
             return;
@@ -1768,7 +2032,7 @@ impl EditorState {
         let tr = self.settings.language.strings();
         let pen_smooth_live = self.drawing && self.tool == ToolKind::Pen && self.pen_smoothed;
         let msg = if let Some(ref ts) = self.typing {
-            Some(format!("{}px  ·  {}", ts.font_px, tr.hud_typing_hint))
+            Some(self.typing_hint(ts))
         } else if let Some(busy) = self.busy_task {
             Some(busy.to_string())
         } else if pen_smooth_live {
@@ -1908,7 +2172,16 @@ impl EditorState {
         let p0 = self.source_to_window(self.drag_start);
         let p1 = self.source_to_window(self.drag_cur);
         let col = self.current_color();
-        let thick = (self.base_stroke_px() * self.canvas_ratio).clamp(2.2, 11.0);
+        let thick = (self.base_stroke_px() * self.canvas_ratio).max(1.6);
+        let edge = {
+            let (a, b) = (self.drag_start, self.drag_cur);
+            self.live_edge((
+                a.x.min(b.x),
+                a.y.min(b.y),
+                (a.x - b.x).abs(),
+                (a.y - b.y).abs(),
+            ))
+        };
 
         match self.tool {
             ToolKind::Arrow => {
@@ -1917,22 +2190,15 @@ impl EditorState {
                 } else {
                     None
                 };
-                self.d2d.draw_live_arrow(
-                    p0,
-                    p1,
-                    ctrl,
-                    col,
-                    thick,
-                    self.settings.arrow_style,
-                    self.settings.annotation_shadow,
-                );
+                self.d2d
+                    .draw_live_arrow(p0, p1, ctrl, col, thick, self.settings.arrow_style, edge);
             }
             ToolKind::Rect => {
                 let x = p0.x.min(p1.x);
                 let y = p0.y.min(p1.y);
                 let w = (p1.x - p0.x).abs();
                 let h = (p1.y - p0.y).abs();
-                let rad = 10.0 * self.canvas_ratio;
+                let rad = 8.0 * self.doc.mark_scale * self.canvas_ratio;
                 self.d2d.draw_live_shape(
                     x,
                     y,
@@ -1940,42 +2206,50 @@ impl EditorState {
                     h,
                     rad,
                     col,
-                    (thick * 0.78).max(2.4),
+                    thick * 0.78,
                     self.settings.shape_style,
-                    self.settings.annotation_shadow,
+                    edge,
                 );
             }
             ToolKind::Cloud => {
-                let arc_w = (self.settings.cloud_arc.arc_px() * self.canvas_ratio).max(12.0);
-                if self.settings.cloud_mode == CloudMode::Freehand {
-                    let wpts: Vec<PointF> = self
-                        .pen_points
-                        .iter()
-                        .map(|&p| self.source_to_window(p))
-                        .collect();
-                    self.d2d.draw_live_freehand_cloud(
-                        &wpts,
-                        arc_w,
-                        col,
-                        (thick * 0.78).max(2.4),
-                        self.settings.annotation_shadow,
-                        false,
-                    );
-                } else {
-                    let x = p0.x.min(p1.x);
-                    let y = p0.y.min(p1.y);
-                    let w = (p1.x - p0.x).abs();
-                    let h = (p1.y - p0.y).abs();
-                    self.d2d.draw_live_cloud(
-                        x,
-                        y,
-                        w,
-                        h,
-                        arc_w,
-                        col,
-                        (thick * 0.78).max(2.4),
-                        self.settings.annotation_shadow,
-                    );
+                let k = self.doc.mark_scale;
+                let puff = self.settings.cloud_arc;
+                let r = self.canvas_ratio;
+                match self.cloud_gesture() {
+                    CloudShape::Box(b) => {
+                        let (w, h) = (b.w as f32, b.h as f32);
+                        let p = self.source_to_window(PointF::new(b.x as f32, b.y as f32));
+                        let arc = puff.arc_px(k, w, h) * r;
+                        let edge = self.live_edge((b.x as f32, b.y as f32, w, h));
+                        self.d2d.draw_live_cloud(
+                            p.x,
+                            p.y,
+                            w * r,
+                            h * r,
+                            arc,
+                            col,
+                            thick * 0.78,
+                            edge,
+                        );
+                    }
+                    CloudShape::Loop(points) => {
+                        let wpts: Vec<PointF> =
+                            points.iter().map(|&p| self.source_to_window(p)).collect();
+                        let ring = Annotation::Pen {
+                            points,
+                            color: col,
+                            thickness: thick,
+                        };
+                        let (x, y, w, h) = ring.bounds();
+                        self.d2d.draw_live_freehand_cloud(
+                            &wpts,
+                            puff.arc_px(k, w, h) * r,
+                            col,
+                            thick * 0.78,
+                            self.live_edge((x, y, w, h)),
+                            true,
+                        );
+                    }
                 }
             }
             ToolKind::Highlight => {
@@ -2014,10 +2288,9 @@ impl EditorState {
                     .collect();
                 if self.pen_smoothed && wpts.len() >= 3 {
                     let smoothed = smooth_polyline(&wpts, 2);
-                    self.d2d
-                        .draw_live_pen(&smoothed, col, (thick * 0.88).max(2.6));
+                    self.d2d.draw_live_pen(&smoothed, col, thick * 0.88);
                 } else {
-                    self.d2d.draw_live_pen(&wpts, col, (thick * 0.88).max(2.6));
+                    self.d2d.draw_live_pen(&wpts, col, thick * 0.88);
                 }
             }
             ToolKind::Step | ToolKind::Text => {}
@@ -2029,80 +2302,88 @@ impl EditorState {
             return;
         };
         let preview = if ts.text.is_empty() {
-            "Type note... |".to_string()
+            self.settings.language.strings().ph_note.to_string()
         } else {
             format!("{}|", ts.text)
         };
-        let (pw, ph, rgba) = render_text_pill_rgba(&preview, ts.color, ts.font_px, ts.style);
-        let wp = self.source_to_window(ts.pos);
-        let dw = pw as f32 * self.canvas_ratio;
-        let dh = ph as f32 * self.canvas_ratio;
-        let rad = ((ts.font_px as f32) * 0.42).clamp(8.0, 14.0) * self.canvas_ratio;
+        let font = ts.font_px as f32;
+        let on_light = self
+            .doc
+            .source
+            .is_light_area((ts.pos.x, ts.pos.y, font * 4.0, font * 2.0));
+        let style = ts.style.resolve(on_light);
+        let (pw, ph, rgba) = render_text_pill_rgba(&preview, ts.color, ts.font_px, style, on_light);
+        let pos = self.keep_inside(ts.pos, pw, ph);
+        let r = self.canvas_ratio;
+        let k = self.doc.mark_scale * r;
+        let wp = self.source_to_window(pos);
+        let (dw, dh) = (pw as f32 * r, ph as f32 * r);
+        let rad = note_radius(ts.font_px, self.doc.mark_scale) * r;
+
+        if let Some(l) = self
+            .doc
+            .leader(ts.link, (pos.x, pos.y, pw as f32, ph as f32))
+        {
+            self.d2d.draw_live_arrow(
+                self.source_to_window(l.start),
+                self.source_to_window(l.end),
+                Some(self.source_to_window(l.ctrl)),
+                l.color,
+                l.thickness * r,
+                ArrowStyle::Sleek,
+                self.live_edge((pos.x, pos.y, pw as f32, ph as f32)),
+            );
+        }
 
         let accent = self.settings.accent.rgba();
-        match ts.style {
-            TextNoteStyle::Glass => {
-                self.d2d.fill_rounded_rect(
-                    wp.x,
-                    wp.y,
-                    dw,
-                    dh,
-                    rad,
-                    D2dColor::rgba(18, 21, 28, 0.66),
-                );
-                self.d2d.stroke_rounded_rect(
-                    wp.x,
-                    wp.y,
-                    dw,
-                    dh,
-                    rad,
-                    D2dColor::from_shot(accent, 0.80),
-                    1.4,
-                );
-                let bar_w = (dh * 0.09).clamp(3.0, 5.0);
-                let bar_m = (dh * 0.22).clamp(5.0, 10.0);
-                self.d2d.fill_rounded_rect(
-                    wp.x + bar_w * 1.3,
-                    wp.y + bar_m,
-                    bar_w,
-                    (dh - bar_m * 2.0).max(6.0),
-                    bar_w * 0.5,
-                    D2dColor::from_shot(ts.color, 1.0),
-                );
-            }
-            TextNoteStyle::Solid => {
-                self.d2d.fill_rounded_rect(
-                    wp.x,
-                    wp.y,
-                    dw,
-                    dh,
-                    rad,
-                    D2dColor::rgba(18, 20, 25, 0.96),
-                );
-                self.d2d.stroke_rounded_rect(
-                    wp.x,
-                    wp.y,
-                    dw,
-                    dh,
-                    rad,
-                    D2dColor::from_shot(accent, 0.80),
-                    1.4,
-                );
-            }
-            TextNoteStyle::Plain => {
-                self.d2d.stroke_rounded_rect(
-                    wp.x,
-                    wp.y,
-                    dw,
-                    dh,
-                    6.0,
-                    D2dColor::rgba(255, 255, 255, 0.35),
-                    1.0,
-                );
-            }
+        let (fill, rim) = match style {
+            TextNoteStyle::Light => (
+                D2dColor::rgba(255, 255, 255, 1.0),
+                D2dColor::from_shot(ts.color, 1.0),
+            ),
+            TextNoteStyle::Plain => (
+                D2dColor::rgba(0, 0, 0, 0.0),
+                D2dColor::from_shot(accent, 0.55),
+            ),
+            TextNoteStyle::Solid => (
+                D2dColor::rgba(18, 20, 25, 0.96),
+                D2dColor::from_shot(accent, 0.80),
+            ),
+            TextNoteStyle::Glass | TextNoteStyle::Auto => (
+                D2dColor::rgba(18, 21, 28, 0.66),
+                D2dColor::from_shot(accent, 0.80),
+            ),
+        };
+        self.d2d.fill_rounded_rect(wp.x, wp.y, dw, dh, rad, fill);
+        self.d2d
+            .stroke_rounded_rect(wp.x, wp.y, dw, dh, rad, rim, 1.6 * k);
+        if matches!(style, TextNoteStyle::Glass | TextNoteStyle::Solid) {
+            let bar_w = (dh * 0.09).clamp(3.0 * k, 5.0 * k);
+            let bar_m = (dh * 0.22).clamp(6.0 * k, 12.0 * k);
+            self.d2d.fill_rounded_rect(
+                wp.x + bar_w * 1.3,
+                wp.y + bar_m,
+                bar_w,
+                (dh - bar_m * 2.0).max(6.0),
+                bar_w * 0.5,
+                D2dColor::from_shot(ts.color, 1.0),
+            );
         }
         self.d2d
             .draw_rgba_overlay(wp.x, wp.y, dw, dh, pw, ph, &rgba);
+        if ts.text.is_empty() {
+            // Fade the placeholder so it does not look like typed text.
+            let veil = D2dColor { a: 0.45, ..fill };
+            let inset = 2.0 * k;
+            self.d2d.fill_rounded_rect(
+                wp.x + inset,
+                wp.y + inset,
+                dw - inset * 2.0,
+                dh - inset * 2.0,
+                (rad - inset).max(0.0),
+                if fill.a > 0.0 { veil } else { fill },
+            );
+        }
     }
 
     fn draw_selection_handles_gpu(&mut self) {
@@ -2238,7 +2519,10 @@ impl EditorState {
         let tr_bar = self.settings.language.strings();
         for tool in ToolKind::ALL {
             let active = !self.crop_mode && self.tool == tool;
-            let has_menu = matches!(tool, ToolKind::Arrow | ToolKind::Rect | ToolKind::Cloud);
+            let has_menu = matches!(
+                tool,
+                ToolKind::Arrow | ToolKind::Rect | ToolKind::Cloud | ToolKind::Text
+            );
             let idx = self.buttons.len();
             let hovered = self.hover_btn == Some(idx);
             self.buttons.push(HitBtn {
@@ -2719,7 +3003,8 @@ impl EditorState {
         let pw = match pop.kind {
             PopupKind::Arrow => pad * 2.0 + tw * 6.0 + gap * 5.0,
             PopupKind::Shape => pad * 2.0 + tw * 4.0 + gap * 3.0,
-            PopupKind::Cloud => pad * 2.0 + tw * 5.0 + gap * 3.0 + 13.0 * s,
+            PopupKind::Cloud => pad * 2.0 + tw * 7.0 + gap * 4.0 + 26.0 * s,
+            PopupKind::Text => pad * 2.0 + tw * 9.0 + gap * 7.0 + 13.0 * s,
             PopupKind::Privacy => pad * 2.0 + tw * 2.0 + gap,
         };
 
@@ -2904,8 +3189,9 @@ impl EditorState {
                     })
                     .unwrap_or(self.settings.cloud_arc);
                 let mut tx = px + pad;
-                // 2 Mode icons: Freehand loop | Scalloped Box
+                // Mode: Auto | Freehand loop | Scalloped Box
                 for (mode, tip) in [
+                    (CloudMode::Auto, tr.opt_auto),
                     (CloudMode::Freehand, tr.mode_freehand),
                     (CloudMode::Box, tr.mode_box),
                 ] {
@@ -2926,6 +3212,13 @@ impl EditorState {
                     } else {
                         D2dColor::rgba(224, 230, 240, 0.92)
                     };
+                    if mode == CloudMode::Auto {
+                        let sz = 10.5 * s;
+                        self.d2d
+                            .draw_text("Auto", tx, ty, tw, th, sz, 600, TextAlign::Center, fg);
+                        tx += tw + gap;
+                        continue;
+                    }
                     self.d2d.draw_cloud_mode_glyph(
                         mode,
                         tx + 2.0 * s,
@@ -2982,6 +3275,140 @@ impl EditorState {
                         fg,
                         s,
                     );
+                    tx += tw + gap;
+                }
+
+                tx += 3.0 * s;
+                self.d2d.fill_rounded_rect(
+                    tx,
+                    ty + 8.0 * s,
+                    1.0,
+                    th - 16.0 * s,
+                    0.5,
+                    D2dColor::rgba(255, 255, 255, 0.14),
+                );
+                tx += 7.0 * s;
+
+                // Note right after drawing: on / off
+                let on = self.settings.cloud_note;
+                let hovered = self.hover_popup_btn == Some(self.popup_buttons.len());
+                self.popup_buttons.push(HitBtn {
+                    x: tx,
+                    y: ty,
+                    w: tw,
+                    h: th,
+                    action: BtnAction::ToggleCloudNote,
+                    tooltip: tr.row_cloud_note,
+                });
+                draw_tile_bg(&self.d2d, tx, on, hovered);
+                let fg = if on {
+                    D2dColor::from_shot(accent, 1.0)
+                } else {
+                    D2dColor::rgba(224, 230, 240, 0.60)
+                };
+                self.d2d
+                    .draw_fluent_icon("\u{E90A}", tx, ty, tw, th, 14.0 * s, fg);
+            }
+            PopupKind::Text => {
+                let cur_note = self
+                    .selected_idx
+                    .and_then(|i| self.doc.annotations.get(i))
+                    .and_then(|a| match a {
+                        Annotation::Text { style, .. } => Some(*style),
+                        _ => None,
+                    });
+                let cur_style = if let Some(ref ts) = self.typing {
+                    ts.style
+                } else {
+                    cur_note.unwrap_or(self.settings.text_style)
+                };
+                let mut tx = px + pad;
+                for (pct, label) in TEXT_SIZES {
+                    let active = self.settings.text_scale.abs_diff(pct) <= 9;
+                    let hovered = self.hover_popup_btn == Some(self.popup_buttons.len());
+                    self.popup_buttons.push(HitBtn {
+                        x: tx,
+                        y: ty,
+                        w: tw,
+                        h: th,
+                        action: BtnAction::SetTextSize(pct),
+                        tooltip: tr.row_text_size,
+                    });
+                    draw_tile_bg(&self.d2d, tx, active, hovered);
+                    let fg = if active {
+                        D2dColor::from_shot(accent, 1.0)
+                    } else {
+                        D2dColor::rgba(224, 230, 240, 0.92)
+                    };
+                    let sz = 12.5 * s;
+                    self.d2d
+                        .draw_text(label, tx, ty, tw, th, sz, 600, TextAlign::Center, fg);
+                    tx += tw + gap;
+                }
+
+                tx += 3.0 * s;
+                self.d2d.fill_rounded_rect(
+                    tx,
+                    ty + 8.0 * s,
+                    1.0,
+                    th - 16.0 * s,
+                    0.5,
+                    D2dColor::rgba(255, 255, 255, 0.14),
+                );
+                tx += 7.0 * s;
+
+                for (style, tip) in [
+                    (TextNoteStyle::Auto, tr.opt_auto),
+                    (TextNoteStyle::Light, tr.note_light),
+                    (TextNoteStyle::Glass, tr.note_glass),
+                    (TextNoteStyle::Plain, tr.note_plain),
+                    (TextNoteStyle::Solid, tr.note_solid),
+                ] {
+                    let active = cur_style == style;
+                    let hovered = self.hover_popup_btn == Some(self.popup_buttons.len());
+                    self.popup_buttons.push(HitBtn {
+                        x: tx,
+                        y: ty,
+                        w: tw,
+                        h: th,
+                        action: BtnAction::SetNoteStyle(style),
+                        tooltip: tip,
+                    });
+                    draw_tile_bg(&self.d2d, tx, active, hovered);
+                    let fg = if active {
+                        D2dColor::from_shot(accent, 1.0)
+                    } else {
+                        D2dColor::rgba(224, 230, 240, 0.92)
+                    };
+                    // A miniature of the card itself
+                    let (cx, cy, cw2, ch2) =
+                        (tx + 9.0 * s, ty + 9.0 * s, tw - 18.0 * s, th - 18.0 * s);
+                    let (card, rim, ink) = match style {
+                        TextNoteStyle::Light => (
+                            Some(D2dColor::rgba(255, 255, 255, 1.0)),
+                            None,
+                            D2dColor::rgba(27, 31, 39, 1.0),
+                        ),
+                        TextNoteStyle::Glass => {
+                            (Some(D2dColor::rgba(255, 255, 255, 0.22)), None, fg)
+                        }
+                        TextNoteStyle::Solid => (Some(D2dColor::rgba(4, 5, 7, 1.0)), Some(fg), fg),
+                        _ => (None, None, fg),
+                    };
+                    if let Some(card) = card {
+                        self.d2d.fill_rounded_rect(cx, cy, cw2, ch2, 4.0 * s, card);
+                    }
+                    if let Some(rim) = rim {
+                        self.d2d
+                            .stroke_rounded_rect(cx, cy, cw2, ch2, 4.0 * s, rim, 1.0 * s);
+                    }
+                    let (label, sz) = if style == TextNoteStyle::Auto {
+                        ("Auto", 10.5 * s)
+                    } else {
+                        ("a", 12.0 * s)
+                    };
+                    self.d2d
+                        .draw_text(label, tx, ty, tw, th, sz, 600, TextAlign::Center, ink);
                     tx += tw + gap;
                 }
             }
@@ -3118,7 +3545,7 @@ impl EditorState {
         let tr = self.settings.language.strings();
         let pen_smooth_live = self.drawing && self.tool == ToolKind::Pen && self.pen_smoothed;
         let left_txt = if let Some(ref ts) = self.typing {
-            format!("{}px  ·  {}", ts.font_px, tr.hud_typing_hint)
+            self.typing_hint(ts)
         } else if let Some(busy) = self.busy_task {
             busy.to_string()
         } else if pen_smooth_live {
@@ -3143,6 +3570,8 @@ impl EditorState {
             msg.clone()
         } else if let Some(ref img) = self.cached_final {
             let note_lbl = match self.settings.text_style {
+                TextNoteStyle::Auto => "",
+                TextNoteStyle::Light => tr.note_light,
                 TextNoteStyle::Glass => tr.note_glass,
                 TextNoteStyle::Plain => tr.note_plain,
                 TextNoteStyle::Solid => tr.note_solid,
@@ -3155,15 +3584,20 @@ impl EditorState {
             let style_lbl = match self.tool {
                 ToolKind::Rect => tr.shape_label(self.settings.shape_style),
                 ToolKind::Cloud => match self.settings.cloud_mode {
+                    CloudMode::Auto => "",
                     CloudMode::Freehand => tr.mode_freehand,
                     CloudMode::Box => tr.mode_box,
                 },
                 _ => tr.arrow_label(self.settings.arrow_style),
             };
-            format!(
-                "{}×{}  ·  {}  ·  {}  ·  {}",
-                img.width, img.height, frame_lbl, style_lbl, note_lbl,
-            )
+            let mut line = format!("{}×{}", img.width, img.height);
+            for part in [frame_lbl, style_lbl, note_lbl] {
+                if !part.is_empty() {
+                    line.push_str("  ·  ");
+                    line.push_str(part);
+                }
+            }
+            line
         } else {
             String::new()
         };
@@ -3540,6 +3974,7 @@ pub fn open_editor(image: ImageBuf) -> Option<ImageBuf> {
         enable_win11_glass_backdrop(hwnd);
         let dpi = GetDpiForWindow(hwnd);
         state.scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+        state.set_mark_scale(dpi as f32 / 96.0);
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let cw = (rc.right - rc.left).max(1);
@@ -3722,13 +4157,14 @@ unsafe extern "system" fn editor_wndproc(
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam >> 16) & 0xFFFF) as i16;
-                let step = if delta > 0 { 2 } else { -2 };
-                if let Some(ref mut ts) = st.typing {
-                    ts.font_px = (ts.font_px + step).clamp(14, 58);
-                    st.default_font_px = ts.font_px;
+                if let Some(px) = st.typing.as_ref().map(|t| t.font_px) {
+                    let next = st.wheel_font(px, delta > 0);
+                    if let Some(ref mut ts) = st.typing {
+                        ts.font_px = next;
+                    }
                     st.request_repaint(hwnd);
-                } else if st.selected_idx.is_some() {
-                    st.resize_selected_text(hwnd, step);
+                } else {
+                    st.resize_selected_text(hwnd, delta > 0);
                 }
                 0
             }
@@ -3741,12 +4177,15 @@ unsafe extern "system" fn editor_wndproc(
                     } else if code == 22 {
                         if let Some(clip) = read_text_from_clipboard() {
                             ts.text.push_str(&clip);
+                            ts.offered = false;
                             st.request_repaint(hwnd);
                         }
                     } else if code >= 32
                         && let Some(ch) = char::from_u32(code)
                     {
                         ts.text.push(ch);
+                        // From here on it is a normal note: holding Backspace must not reach the cloud.
+                        ts.offered = false;
                         st.request_repaint(hwnd);
                     }
                 }
@@ -3755,6 +4194,19 @@ unsafe extern "system" fn editor_wndproc(
             WM_KEYDOWN => {
                 let vk = wparam as u32;
                 let shift = is_shift_down();
+
+                // An offered cloud note that is still empty must not swallow copy, undo or delete.
+                if st.offer_pending() {
+                    let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                    let leave = (ctrl && matches!(vk, 0x43 | 0x53 | 0x59 | 0x5A))
+                        || (vk == VK_RETURN as u32 && !shift)
+                        || vk == VK_DELETE as u32
+                        || vk == VK_BACK as u32;
+                    if leave {
+                        st.typing = None;
+                        st.request_repaint(hwnd);
+                    }
+                }
 
                 if st.typing.is_some() {
                     if vk == VK_ESCAPE as u32 {
@@ -3826,7 +4278,14 @@ unsafe extern "system" fn editor_wndproc(
                     0x41 => select_tool(st, hwnd, ToolKind::Arrow),
                     0x52 => select_tool(st, hwnd, ToolKind::Rect),
                     0x48 => select_tool(st, hwnd, ToolKind::Highlight),
-                    0x54 => select_tool(st, hwnd, ToolKind::Text),
+                    0x54 => {
+                        let idx = st.selected_idx;
+                        select_tool(st, hwnd, ToolKind::Text);
+                        // T with a cloud selected writes the note for that cloud.
+                        if let Some(idx) = idx {
+                            st.begin_cloud_note(idx, false);
+                        }
+                    }
                     0x4E => select_tool(st, hwnd, ToolKind::Step),
                     0x44 => select_tool(st, hwnd, ToolKind::Pen),
                     0x58 => select_tool(st, hwnd, ToolKind::Blur),
@@ -3970,10 +4429,8 @@ unsafe extern "system" fn editor_wndproc(
                                     st.pen_points.push(raw_pt);
                                 }
                             }
-                        } else if st.tool == ToolKind::Cloud
-                            && st.settings.cloud_mode == CloudMode::Freehand
-                        {
-                            st.drag_cur = raw_pt;
+                        } else if st.tool == ToolKind::Cloud {
+                            st.drag_cur = st.apply_snapped_endpoint(raw_pt, shift);
                             if st
                                 .pen_points
                                 .last()
@@ -4122,6 +4579,9 @@ unsafe extern "system" fn editor_wndproc(
                             BtnAction::SetShapeStyle(style) => st.apply_shape_style(hwnd, style),
                             BtnAction::SetCloudMode(mode) => st.apply_cloud_mode(hwnd, mode),
                             BtnAction::SetCloudArc(arc) => st.apply_cloud_arc(hwnd, arc),
+                            BtnAction::ToggleCloudNote => st.toggle_cloud_note(hwnd),
+                            BtnAction::SetTextSize(p) => st.apply_text_size(hwnd, p),
+                            BtnAction::SetNoteStyle(n) => st.apply_note_style(hwnd, n),
                             BtnAction::Tool(t) => select_tool(st, hwnd, t),
                             BtnAction::AutoRedact => st.do_auto_redact_async(hwnd),
                             BtnAction::RunOcr => st.do_ocr_async(hwnd),
@@ -4159,6 +4619,7 @@ unsafe extern "system" fn editor_wndproc(
                                 ToolKind::Arrow => Some(PopupKind::Arrow),
                                 ToolKind::Rect => Some(PopupKind::Shape),
                                 ToolKind::Cloud => Some(PopupKind::Cloud),
+                                ToolKind::Text => Some(PopupKind::Text),
                                 _ => None,
                             };
                             if !st.crop_mode
@@ -4217,6 +4678,10 @@ unsafe extern "system" fn editor_wndproc(
                         BtnAction::SetShapeStyle(style) => st.apply_shape_style(hwnd, style),
                         BtnAction::SetCloudMode(mode) => st.apply_cloud_mode(hwnd, mode),
                         BtnAction::SetCloudArc(arc) => st.apply_cloud_arc(hwnd, arc),
+                        // Only ever shown in popovers, handled above
+                        BtnAction::ToggleCloudNote
+                        | BtnAction::SetTextSize(_)
+                        | BtnAction::SetNoteStyle(_) => {}
                         BtnAction::AutoRedact => st.do_auto_redact_async(hwnd),
                         BtnAction::RunOcr => st.do_ocr_async(hwnd),
                         BtnAction::Copy => {
@@ -4305,8 +4770,7 @@ unsafe extern "system" fn editor_wndproc(
                     st.selected_idx = None;
                     if st.tool == ToolKind::Step {
                         let num = st.doc.next_step_number();
-                        let rad = ((st.doc.source.width.max(st.doc.source.height) as f32) * 0.017)
-                            .clamp(15.0, 26.0);
+                        let rad = st.step_radius();
                         st.doc.push(Annotation::Step {
                             pos: pt,
                             number: num,
@@ -4321,9 +4785,11 @@ unsafe extern "system" fn editor_wndproc(
                         st.typing = Some(TypingState {
                             pos: pt,
                             text: String::new(),
-                            font_px: st.default_font_px,
+                            font_px: st.note_font_px(),
                             color: st.current_color(),
                             style: st.settings.text_style,
+                            link: 0,
+                            offered: false,
                             original_ann: None,
                         });
                         st.request_repaint(hwnd);
@@ -4334,10 +4800,7 @@ unsafe extern "system" fn editor_wndproc(
                         st.pen_points.clear();
                         st.pen_smoothed = st.tool == ToolKind::Pen && is_shift_down();
                         st.pen_smooth_pos = pt;
-                        if st.tool == ToolKind::Pen
-                            || (st.tool == ToolKind::Cloud
-                                && st.settings.cloud_mode == CloudMode::Freehand)
-                        {
+                        if matches!(st.tool, ToolKind::Pen | ToolKind::Cloud) {
                             st.pen_points.push(pt);
                         }
                         SetCapture(hwnd);
@@ -4380,11 +4843,15 @@ unsafe extern "system" fn editor_wndproc(
                             st.request_repaint(hwnd);
                         }
                         BtnAction::Tool(
-                            t @ (ToolKind::Arrow | ToolKind::Rect | ToolKind::Cloud),
+                            t @ (ToolKind::Arrow
+                            | ToolKind::Rect
+                            | ToolKind::Cloud
+                            | ToolKind::Text),
                         ) => {
                             let kind = match t {
                                 ToolKind::Arrow => PopupKind::Arrow,
                                 ToolKind::Rect => PopupKind::Shape,
+                                ToolKind::Text => PopupKind::Text,
                                 _ => PopupKind::Cloud,
                             };
                             st.tool = t;
@@ -4411,6 +4878,7 @@ unsafe extern "system" fn editor_wndproc(
                         Some(Annotation::Cloud { .. } | Annotation::CloudFreehand { .. }) => {
                             Some(PopupKind::Cloud)
                         }
+                        Some(Annotation::Text { .. }) => Some(PopupKind::Text),
                         _ => None,
                     };
                     if let Some(kind) = kind_opt {
@@ -4500,8 +4968,6 @@ unsafe extern "system" fn editor_wndproc(
                         }
                         return 0;
                     }
-                    let freehand_cloud =
-                        st.tool == ToolKind::Cloud && st.settings.cloud_mode == CloudMode::Freehand;
                     if let Some(raw_pt) = st.window_to_source(mx, my) {
                         if st.tool == ToolKind::Pen {
                             let final_pt = if st.pen_smoothed {
@@ -4513,8 +4979,8 @@ unsafe extern "system" fn editor_wndproc(
                             if st.pen_points.last().is_none_or(|p| p.dist(final_pt) >= 1.5) {
                                 st.pen_points.push(final_pt);
                             }
-                        } else if freehand_cloud {
-                            st.drag_cur = raw_pt;
+                        } else if st.tool == ToolKind::Cloud {
+                            st.drag_cur = st.apply_snapped_endpoint(raw_pt, shift);
                             if st.pen_points.last().is_none_or(|p| p.dist(raw_pt) >= 1.5) {
                                 st.pen_points.push(raw_pt);
                             }
@@ -4522,8 +4988,14 @@ unsafe extern "system" fn editor_wndproc(
                             st.drag_cur = st.apply_snapped_endpoint(raw_pt, shift);
                         }
                     }
-                    let committed = if freehand_cloud {
-                        if st.pen_points.len() >= 3 {
+                    let committed = if st.tool == ToolKind::Cloud {
+                        // A loop may end where it began, so measure how far the pointer got.
+                        let reach = st
+                            .pen_points
+                            .iter()
+                            .map(|p| p.dist(st.drag_start))
+                            .fold(0.0, f32::max);
+                        if reach >= 6.0 * st.doc.mark_scale {
                             st.build_preview()
                         } else {
                             None
@@ -4545,9 +5017,13 @@ unsafe extern "system" fn editor_wndproc(
                     if let Some(ann) = committed {
                         st.doc.push(ann);
                         // Immediately select newly drawn Arrow/Frame/Highlight so its handles appear!
-                        st.selected_idx = Some(st.doc.annotations.len().saturating_sub(1));
+                        let idx = st.doc.annotations.len().saturating_sub(1);
+                        st.selected_idx = Some(idx);
                         st.status_msg = None;
                         st.invalidate_doc();
+                        if st.settings.cloud_note {
+                            st.begin_cloud_note(idx, true);
+                        }
                     }
                     st.request_repaint(hwnd);
                 }
@@ -4677,8 +5153,13 @@ mod tests {
     #[test]
     fn direct_note_manipulation_move_delete_undo_works() {
         let mut doc = Document::new(ImageBuf::new_solid(400, 300, Rgba::new(16, 18, 22, 255)));
-        let (pw, ph, rgba) =
-            render_text_pill_rgba("Line 1\nLine 2", Rgba::LIME, 22, TextNoteStyle::Glass);
+        let (pw, ph, rgba) = render_text_pill_rgba(
+            "Line 1\nLine 2",
+            Rgba::LIME,
+            22,
+            TextNoteStyle::Glass,
+            false,
+        );
         assert!(pw > 60 && ph > 40);
         doc.push(Annotation::Text {
             pos: PointF::new(50.0, 60.0),
@@ -4686,6 +5167,7 @@ mod tests {
             color: Rgba::LIME,
             font_px: 22,
             style: TextNoteStyle::Glass,
+            link: 0,
             pill_w: pw,
             pill_h: ph,
             pill_rgba: rgba,
@@ -4773,5 +5255,52 @@ mod tests {
         assert_eq!(shifted.h, 420);
         let tiny = EditorState::compute_resized_region(base, RegionHandle::R, -999, 0, 1920, 1080);
         assert_eq!(tiny.w, 24);
+    }
+
+    #[test]
+    fn cloud_note_prefers_empty_space_and_vanishes_when_ignored() {
+        let mut img = ImageBuf::new_solid(1200, 800, Rgba::new(255, 255, 255, 255));
+        // Busy rows below the cloud, blank paper above it.
+        for y in (460..800).filter(|y| y % 8 < 3) {
+            let row = y * 1200 * 4;
+            img.data[row..row + 1200 * 4].fill(30);
+        }
+        let mut st = EditorState::new(img).unwrap();
+        st.settings = AppSettings::default();
+        st.doc.push(Annotation::Cloud {
+            id: 1,
+            rect: RectI {
+                x: 500,
+                y: 380,
+                w: 120,
+                h: 70,
+            },
+            color: Rgba::RED,
+            thickness: 3.0,
+            arc_size: CloudArcSize::Medium,
+        });
+        assert!(st.begin_cloud_note(0, true));
+        assert!(st.typing.as_ref().unwrap().pos.y < 450.0);
+        // Nothing typed: no note, and the cloud can be offered one again.
+        assert!(st.offer_pending());
+        st.commit_typing(std::ptr::null_mut());
+        assert_eq!(st.doc.annotations.len(), 1);
+        assert!(st.begin_cloud_note(0, true));
+        st.typing.as_mut().unwrap().text = "ok".into();
+        st.commit_typing(std::ptr::null_mut());
+        assert!(matches!(
+            &st.doc.annotations[1],
+            Annotation::Text { link: 1, .. }
+        ));
+        // A long note stays inside the picture and off its cloud.
+        st.doc.annotations.truncate(1);
+        assert!(st.begin_cloud_note(0, true));
+        st.typing.as_mut().unwrap().text = "a long note that needs two lines ".repeat(2);
+        st.commit_typing(std::ptr::null_mut());
+        let (x, y, w, h) = st.doc.annotations[1].bounds();
+        assert!(x >= 0.0 && y >= 0.0 && x + w <= 1200.0 && y + h <= 800.0);
+        assert!(x >= 620.0 || x + w <= 500.0 || y >= 450.0 || y + h <= 380.0);
+        // One note per cloud.
+        assert!(!st.begin_cloud_note(0, true));
     }
 }

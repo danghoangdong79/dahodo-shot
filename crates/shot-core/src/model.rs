@@ -14,6 +14,8 @@ impl Rgba {
         Self { r, g, b, a }
     }
 
+    pub const RED: Self = Self::new(229, 72, 77, 255); // #E5484D (first swatch, reads on paper and on dark UIs)
+    pub const BLUE: Self = Self::new(31, 143, 224, 255); // #1F8FE0
     pub const CORAL: Self = Self::new(255, 91, 61, 255); // #FF5B3D
     pub const AMBER: Self = Self::new(245, 158, 11, 255); // #F59E0B
     pub const MINT: Self = Self::new(74, 222, 128, 255); // #4ADE80
@@ -24,10 +26,10 @@ impl Rgba {
     pub const INK: Self = Self::new(24, 26, 32, 255); // #181A20 (crisp on white docs/PDFs)
 
     pub const PALETTE: [Self; 7] = [
-        Self::CORAL,
+        Self::RED,
         Self::AMBER,
         Self::MINT,
-        Self::CYAN,
+        Self::BLUE,
         Self::VIOLET,
         Self::IVORY,
         Self::INK,
@@ -357,6 +359,8 @@ impl ShapeStyle {
 /// Drawing mode for Revision Cloud (`Khoanh mây`): Freehand loop (AutoCAD `REVCLOUD`) or rectangular Box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloudMode {
+    /// Read the gesture: a straight drag gives a box, going round gives a loop
+    Auto,
     Freehand,
     Box,
 }
@@ -364,6 +368,7 @@ pub enum CloudMode {
 impl CloudMode {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Auto => "Auto",
             Self::Freehand => "Freehand",
             Self::Box => "Box",
         }
@@ -387,17 +392,26 @@ impl CloudArcSize {
         }
     }
 
-    pub fn arc_px(self) -> f32 {
-        match self {
-            Self::Small => 22.0,
-            Self::Medium => 34.0,
-            Self::Large => 48.0,
-        }
+    /// Puff length for a cloud of `w` x `h` image pixels on a screen scaled by `k` (1.0 = 96 DPI).
+    /// Small clouds get smaller puffs so they still read as a cloud, huge ones never turn into lace.
+    pub fn arc_px(self, k: f32, w: f32, h: f32) -> f32 {
+        let base = match self {
+            Self::Small => 16.0,
+            Self::Medium => 23.0,
+            Self::Large => 32.0,
+        } * k;
+        base.min(w.min(h) * 0.42)
+            .max((w + h) * 2.0 / 90.0)
+            .max(7.0 * k)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextNoteStyle {
+    /// Light card over light pixels, Glass over dark ones (resolved when the note is placed)
+    Auto,
+    /// White card, dark text, border in the annotation colour
+    Light,
     /// Translucent frosted glass blurring the real screenshot pixels behind the card
     Glass,
     /// Pure borderless crisp typography with soft drop shadow (100% see-through)
@@ -409,9 +423,19 @@ pub enum TextNoteStyle {
 impl TextNoteStyle {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Auto => "Auto",
+            Self::Light => "Light",
             Self::Glass => "Glass",
             Self::Plain => "Plain",
             Self::Solid => "Solid",
+        }
+    }
+
+    pub fn resolve(self, on_light: bool) -> Self {
+        match self {
+            Self::Auto if on_light => Self::Light,
+            Self::Auto => Self::Glass,
+            other => other,
         }
     }
 }
@@ -520,6 +544,191 @@ impl ImageBuf {
     }
 }
 
+impl ImageBuf {
+    /// True when the area is mostly light (paper, documents, drawings). Sampled on a coarse grid.
+    pub fn is_light_area(&self, (x, y, w, h): (f32, f32, f32, f32)) -> bool {
+        const N: usize = 24;
+        let (iw, ih) = (self.width as usize, self.height as usize);
+        if iw == 0 || ih == 0 {
+            return false;
+        }
+        let at = |from: f32, len: f32, i: usize, max: usize| {
+            ((from + len * (i as f32 + 0.5) / N as f32).max(0.0) as usize).min(max - 1)
+        };
+        let mut light = 0;
+        for r in 0..N {
+            for c in 0..N {
+                let o = (at(y, h, r, ih) * iw + at(x, w, c, iw)) * 4;
+                let p = &self.data[o..o + 3];
+                let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                light += (luma > 160.0) as usize;
+            }
+        }
+        light * 2 >= N * N
+    }
+
+    /// How much is going on in an area, 0.0 (one flat colour) to about 1.0. Used to keep notes off
+    /// text and drawing lines.
+    pub fn busyness(&self, (x, y, w, h): (f32, f32, f32, f32)) -> f32 {
+        const COLS: usize = 72;
+        const ROWS: usize = 24;
+        let mut shades = [0u32; 16];
+        for r in 0..ROWS {
+            for c in 0..COLS {
+                let px = x + w * (c as f32 + 0.5) / COLS as f32;
+                let py = y + h * (r as f32 + 0.5) / ROWS as f32;
+                let px = (px.max(0.0) as usize).min(self.width.max(1) as usize - 1);
+                let py = (py.max(0.0) as usize).min(self.height.max(1) as usize - 1);
+                let o = (py * self.width as usize + px) * 4;
+                let p = &self.data[o..o + 3];
+                let luma = (p[0] as u32 * 77 + p[1] as u32 * 151 + p[2] as u32 * 28) >> 8;
+                shades[(luma >> 4) as usize] += 1;
+            }
+        }
+        let flat = shades.iter().max().copied().unwrap_or(0);
+        1.0 - flat as f32 / (COLS * ROWS) as f32
+    }
+
+    pub fn is_light(&self) -> bool {
+        self.is_light_area((0.0, 0.0, self.width as f32, self.height as f32))
+    }
+}
+
+/// How a mark is lifted off the pixels behind it. The value is the screen scale (1.0 = 96 DPI).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edge {
+    None,
+    /// Soft dark shadow, for dark screenshots
+    Shadow(f32),
+    /// Thin white outline, for paper: keeps marks readable across drawing lines without dirtying them
+    Halo(f32),
+}
+
+/// What a cloud gesture turned out to be.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CloudShape {
+    Box(RectI),
+    Loop(Vec<PointF>),
+}
+
+/// Read a cloud drag. `path` is everything the pointer went through and `min_side` the smallest
+/// useful box side, so a quick swipe along a text line still gives a cloud around that line.
+pub fn read_cloud_gesture(
+    path: &[PointF],
+    start: PointF,
+    cur: PointF,
+    mode: CloudMode,
+    min_side: f32,
+) -> CloudShape {
+    let looped = match mode {
+        CloudMode::Box => false,
+        CloudMode::Freehand => path.len() >= 3,
+        CloudMode::Auto => goes_round(path, start, cur, min_side),
+    };
+    if looped {
+        return CloudShape::Loop(tidy_loop(path, min_side * 0.5));
+    }
+    let (mut x0, mut x1) = (start.x.min(cur.x), start.x.max(cur.x));
+    let (mut y0, mut y1) = (start.y.min(cur.y), start.y.max(cur.y));
+    for (a, b) in [(&mut x0, &mut x1), (&mut y0, &mut y1)] {
+        let missing = min_side - (*b - *a);
+        if missing > 0.0 {
+            *a -= missing * 0.5;
+            *b += missing * 0.5;
+        }
+    }
+    CloudShape::Box(RectI::from_points(
+        x0.round() as i32,
+        y0.round() as i32,
+        x1.round() as i32,
+        y1.round() as i32,
+    ))
+}
+
+/// A loop comes back towards its start and encloses area; a box drag ends far away from it.
+fn goes_round(path: &[PointF], start: PointF, cur: PointF, min_side: f32) -> bool {
+    let (_, _, w, h) = points_bounds(path);
+    if path.len() < 6 || w.min(h) < min_side * 0.8 {
+        return false;
+    }
+    let mut area2 = 0.0;
+    for (i, a) in path.iter().enumerate() {
+        let b = path[(i + 1) % path.len()];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    let bbox = w * h;
+    let drag = (cur.x - start.x).abs() * (cur.y - start.y).abs();
+    drag < bbox * 0.5 && area2.abs() * 0.5 > bbox * 0.38
+}
+
+fn points_bounds(points: &[PointF]) -> (f32, f32, f32, f32) {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in points {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    if points.is_empty() {
+        (0.0, 0.0, 0.0, 0.0)
+    } else {
+        (x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+/// Turn a hand-drawn loop into a calm closed shape: cut the overlap where the ends crossed, space
+/// the points evenly, average the hand shake out and scale back to the size that was drawn.
+pub fn tidy_loop(path: &[PointF], step: f32) -> Vec<PointF> {
+    if path.len() < 3 {
+        return path.to_vec();
+    }
+    let (bx, by, bw, bh) = points_bounds(path);
+    let quarter = path.len() / 4;
+    let (mut from, mut to, mut best) = (0, path.len() - 1, path[0].dist(path[path.len() - 1]));
+    for i in 0..quarter {
+        for j in path.len() - quarter..path.len() {
+            // Prefer keeping the whole stroke when two cuts are about as good.
+            let d = path[i].dist(path[j]) + (i + path.len() - 1 - j) as f32 * 0.05;
+            if d < best {
+                (from, to, best) = (i, j, d);
+            }
+        }
+    }
+    let ring = &path[from..=to];
+    let n = ring.len();
+    let total: f32 = (0..n).map(|i| ring[i].dist(ring[(i + 1) % n])).sum();
+    let count = ((total / step.max(2.0)) as usize).clamp(24, 160);
+    let mut pts = Vec::with_capacity(count);
+    let (mut seg, mut walked) = (0, 0.0);
+    for k in 0..count {
+        let target = total * k as f32 / count as f32;
+        loop {
+            let d = ring[seg].dist(ring[(seg + 1) % n]);
+            if walked + d >= target || seg == n - 1 {
+                let t = if d > 1e-4 { (target - walked) / d } else { 0.0 };
+                pts.push(ring[seg].lerp(ring[(seg + 1) % n], t.clamp(0.0, 1.0)));
+                break;
+            }
+            walked += d;
+            seg += 1;
+        }
+    }
+    for _ in 0..(count / 10).clamp(3, 10) {
+        pts = (0..count)
+            .map(|i| {
+                let (a, b, c) = (pts[(i + count - 1) % count], pts[i], pts[(i + 1) % count]);
+                PointF::new((a.x + b.x * 2.0 + c.x) / 4.0, (a.y + b.y * 2.0 + c.y) / 4.0)
+            })
+            .collect();
+    }
+    let (sx, sy, sw, sh) = points_bounds(&pts);
+    let (kx, ky) = (bw / sw.max(1.0), bh / sh.max(1.0));
+    for p in &mut pts {
+        *p = PointF::new(bx + (p.x - sx) * kx, by + (p.y - sy) * ky);
+    }
+    pts
+}
+
 /// Core 8 focused annotation tools (direct manipulation works in EVERY tool!).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolKind {
@@ -548,6 +757,8 @@ impl ToolKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackdropPreset {
+    /// Frost for light screenshots, Graphite for dark ones
+    Auto,
     QuietGraphite,
     ObsidianLime,
     MidnightSlate,
@@ -559,12 +770,21 @@ pub enum BackdropPreset {
 impl BackdropPreset {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Auto => "Auto",
             Self::QuietGraphite => "Graphite",
             Self::ObsidianLime => "Obsidian",
             Self::MidnightSlate => "Slate",
             Self::ChampagneWarm => "Warm",
             Self::ArcticFrost => "Frost",
             Self::None => "Raw",
+        }
+    }
+
+    pub fn resolve(self, on_light: bool) -> Self {
+        match self {
+            Self::Auto if on_light => Self::ArcticFrost,
+            Self::Auto => Self::QuietGraphite,
+            other => other,
         }
     }
 }
@@ -680,6 +900,8 @@ pub enum Annotation {
     },
     /// Bluebeam / CAD-grade Revision Cloud (Khoanh mây) with crisp scalloped arcs (Box mode)
     Cloud {
+        /// Lets a note point at this cloud (`Text::link`); 0 = never linked
+        id: u32,
         rect: RectI,
         color: Rgba,
         thickness: f32,
@@ -687,6 +909,7 @@ pub enum Annotation {
     },
     /// Freehand AutoCAD REVCLOUD-style arbitrary-shape scalloped loop
     CloudFreehand {
+        id: u32,
         points: Vec<PointF>,
         color: Rgba,
         thickness: f32,
@@ -718,6 +941,8 @@ pub enum Annotation {
         color: Rgba,
         font_px: i32,
         style: TextNoteStyle,
+        /// Id of the cloud this note explains (an arrow is drawn to it); 0 = free note
+        link: u32,
         /// Rendered text foreground (transparent background RGBA8) supplied by DirectWrite/GDI
         pill_w: u32,
         pill_h: u32,
@@ -785,17 +1010,8 @@ impl Annotation {
                 if points.is_empty() {
                     return (0.0, 0.0, 0.0, 0.0);
                 }
-                let mut x0 = f32::MAX;
-                let mut y0 = f32::MAX;
-                let mut x1 = f32::MIN;
-                let mut y1 = f32::MIN;
-                for p in points {
-                    x0 = x0.min(p.x);
-                    y0 = y0.min(p.y);
-                    x1 = x1.max(p.x);
-                    y1 = y1.max(p.y);
-                }
-                (x0, y0, (x1 - x0).max(10.0), (y1 - y0).max(10.0))
+                let (x, y, w, h) = points_bounds(points);
+                (x, y, w.max(10.0), h.max(10.0))
             }
             Self::Text {
                 pos,
@@ -848,9 +1064,18 @@ impl Annotation {
                     PointF::new(pos.x + radius * 0.9, pos.y - radius * 0.9),
                 )]
             }
-            Self::Pen { .. } | Self::CloudFreehand { .. } => {
+            Self::Pen { .. } => {
                 let (x, y, w, _) = self.bounds();
                 vec![(HandleKind::DeleteBtn, PointF::new(x + w, y))]
+            }
+            Self::CloudFreehand { .. } => {
+                let (x, y, w, h) = self.bounds();
+                vec![
+                    (HandleKind::RectTL, PointF::new(x, y)),
+                    (HandleKind::DeleteBtn, PointF::new(x + w, y)),
+                    (HandleKind::RectBL, PointF::new(x, y + h)),
+                    (HandleKind::RectBR, PointF::new(x + w, y + h)),
+                ]
             }
         }
     }
@@ -865,7 +1090,29 @@ impl Annotation {
     }
 
     pub fn drag_handle(&mut self, kind: HandleKind, pt: PointF, shift: bool) {
+        let (bx, by, bw, bh) = self.bounds();
         match (self, kind) {
+            (
+                Self::CloudFreehand { points, .. },
+                k @ (HandleKind::RectTL | HandleKind::RectBL | HandleKind::RectBR),
+            ) => {
+                // Stretch the loop from the opposite corner; it never flips over.
+                let left = k != HandleKind::RectBR;
+                let top = k == HandleKind::RectTL;
+                let ax = if left { bx + bw } else { bx };
+                let ay = if top { by + bh } else { by };
+                let w = if left { ax - pt.x } else { pt.x - ax };
+                let h = if top { ay - pt.y } else { pt.y - ay };
+                let (mut kx, mut ky) = (w.max(16.0) / bw, h.max(16.0) / bh);
+                if shift {
+                    kx = kx.max(ky);
+                    ky = kx;
+                }
+                for p in points {
+                    p.x = ax + (p.x - ax) * kx;
+                    p.y = ay + (p.y - ay) * ky;
+                }
+            }
             (
                 Self::Arrow {
                     start, end, ctrl, ..
@@ -1090,6 +1337,13 @@ impl Annotation {
         }
     }
 
+    pub fn cloud_id(&self) -> Option<u32> {
+        match self {
+            Self::Cloud { id, .. } | Self::CloudFreehand { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
     pub fn set_color(&mut self, new_col: Rgba) -> bool {
         match self {
             Self::Arrow { color, .. }
@@ -1122,9 +1376,142 @@ pub struct Document {
     redo_stack: Vec<DocSnapshot>,
     pub beautify: BeautifyConfig,
     pub annotation_shadow: bool,
+    /// Scale of the screen the capture came from (1.0 = 96 DPI). Marks are sized in logical pixels.
+    pub mark_scale: f32,
+}
+
+/// Arrow from a note to the cloud it explains.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Leader {
+    pub start: PointF,
+    pub end: PointF,
+    pub ctrl: PointF,
+    pub color: Rgba,
+    pub thickness: f32,
 }
 
 impl Document {
+    /// Separation style for a mark covering `bounds`.
+    pub fn edge_for(&self, bounds: (f32, f32, f32, f32)) -> Edge {
+        if !self.annotation_shadow {
+            Edge::None
+        } else if self.source.is_light_area(bounds) {
+            Edge::Halo(self.mark_scale)
+        } else {
+            Edge::Shadow(self.mark_scale)
+        }
+    }
+
+    pub fn next_cloud_id(&self) -> u32 {
+        // Undone clouds may come back with redo, so their ids stay taken.
+        let past = self.undo_stack.iter().chain(&self.redo_stack);
+        past.map(|s| &s.annotations)
+            .chain([&self.annotations])
+            .flatten()
+            .filter_map(Annotation::cloud_id)
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    pub fn find_cloud(&self, id: u32) -> Option<&Annotation> {
+        self.annotations
+            .iter()
+            .find(|a| id != 0 && a.cloud_id() == Some(id))
+    }
+
+    /// Arrow for a note occupying `note` (x, y, w, h). None when the cloud is gone or touches it.
+    pub fn leader(&self, link: u32, note: (f32, f32, f32, f32)) -> Option<Leader> {
+        let k = self.mark_scale;
+        let cloud = self.find_cloud(link)?;
+        let (cx, cy, cw, ch) = cloud.bounds();
+        let (nx, ny, nw, nh) = note;
+        let center = PointF::new(nx + nw * 0.5, ny + nh * 0.5);
+        // Free space between the two boxes on each axis (negative = they overlap on that axis).
+        let (dx, dy) = (
+            (cx - (nx + nw)).max(nx - (cx + cw)),
+            (cy - (ny + nh)).max(ny - (cy + ch)),
+        );
+        if dx <= 0.0 && dy <= 0.0 {
+            return None;
+        }
+        let (color, thickness, arc, target) = match cloud {
+            Annotation::Cloud {
+                color,
+                thickness,
+                arc_size,
+                ..
+            } => {
+                let t = PointF::new(
+                    center.x.clamp(cx + cw * 0.2, cx + cw * 0.8),
+                    center.y.clamp(cy + ch * 0.2, cy + ch * 0.8),
+                );
+                // Leave through the side that faces the note.
+                let t = if dy >= dx {
+                    PointF::new(
+                        t.x,
+                        if center.y > cy + ch * 0.5 {
+                            cy + ch
+                        } else {
+                            cy
+                        },
+                    )
+                } else {
+                    PointF::new(
+                        if center.x > cx + cw * 0.5 {
+                            cx + cw
+                        } else {
+                            cx
+                        },
+                        t.y,
+                    )
+                };
+                (*color, *thickness, arc_size.arc_px(k, cw, ch), t)
+            }
+            Annotation::CloudFreehand {
+                points,
+                color,
+                thickness,
+                arc_size,
+                ..
+            } => {
+                let t = points
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| a.dist(center).total_cmp(&b.dist(center)))?;
+                (*color, *thickness, arc_size.arc_px(k, cw, ch), t)
+            }
+            _ => return None,
+        };
+        // Edge of the note facing the cloud, kept away from the rounded corners.
+        let start = if target.y < ny || target.y > ny + nh {
+            PointF::new(
+                target.x.clamp(nx + nw * 0.15, nx + nw * 0.85),
+                if target.y < ny { ny } else { ny + nh },
+            )
+        } else {
+            PointF::new(if target.x < nx { nx } else { nx + nw }, center.y)
+        };
+        let len = start.dist(target);
+        let gap = arc * 0.36 + 3.0 * k;
+        if len < gap + 9.0 * k {
+            return None;
+        }
+        let end = target.lerp(start, gap / len);
+        let (dx, dy) = (end.x - start.x, end.y - start.y);
+        let ctrl = PointF::new(
+            (start.x + end.x) * 0.5 - dy * 0.10,
+            (start.y + end.y) * 0.5 + dx * 0.10,
+        );
+        Some(Leader {
+            start,
+            end,
+            ctrl,
+            color,
+            thickness,
+        })
+    }
+
     pub fn new(source: ImageBuf) -> Self {
         Self {
             source,
@@ -1133,6 +1520,7 @@ impl Document {
             redo_stack: Vec::new(),
             beautify: BeautifyConfig::default(),
             annotation_shadow: true,
+            mark_scale: 1.0,
         }
     }
 
@@ -1300,7 +1688,7 @@ impl Document {
     }
 
     pub fn adjust_padding(&mut self, delta: i32) {
-        let next = (self.beautify.padding as i32 + delta).clamp(24, 220) as u32;
+        let next = (self.beautify.padding as i32 + delta).clamp(24, 420) as u32;
         self.beautify.padding = next;
         self.beautify.enabled = true;
     }

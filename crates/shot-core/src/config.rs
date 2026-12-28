@@ -24,6 +24,10 @@ pub struct AppSettings {
     pub text_style: TextNoteStyle,
     pub cloud_mode: CloudMode,
     pub cloud_arc: CloudArcSize,
+    /// Offer a linked note right after drawing a cloud
+    pub cloud_note: bool,
+    /// Note text size in percent of the automatic size
+    pub text_scale: u32,
     pub default_frame: BackdropPreset,
     pub frame_enabled: bool,
     pub corner_radius: f32,
@@ -46,10 +50,12 @@ impl Default for AppSettings {
             stroke_size: StrokeSize::Medium,
             arrow_style: ArrowStyle::Sleek,
             shape_style: ShapeStyle::Rect,
-            text_style: TextNoteStyle::Glass,
-            cloud_mode: CloudMode::Freehand,
+            text_style: TextNoteStyle::Auto,
+            cloud_mode: CloudMode::Auto,
             cloud_arc: CloudArcSize::Medium,
-            default_frame: BackdropPreset::QuietGraphite,
+            cloud_note: true,
+            text_scale: 100,
+            default_frame: BackdropPreset::Auto,
             frame_enabled: false,
             corner_radius: 16.0,
             annotation_shadow: true,
@@ -151,6 +157,9 @@ impl AppSettings {
         let Ok(raw) = fs::read_to_string(path) else {
             return s;
         };
+        // Files written before 0.8.8 list every default. Move untouched defaults to the new ones,
+        // keep everything the user picked.
+        let old_file = !raw.lines().any(|l| l.starts_with("settings_version="));
         for line in raw.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -196,14 +205,23 @@ impl AppSettings {
                     s.text_style = match val {
                         "plain" => TextNoteStyle::Plain,
                         "solid" => TextNoteStyle::Solid,
-                        _ => TextNoteStyle::Glass,
+                        "light" => TextNoteStyle::Light,
+                        "glass" if !old_file => TextNoteStyle::Glass,
+                        _ => TextNoteStyle::Auto,
                     };
                 }
                 "cloud_mode" => {
                     s.cloud_mode = match val {
                         "box" => CloudMode::Box,
-                        _ => CloudMode::Freehand,
+                        "freehand" if !old_file => CloudMode::Freehand,
+                        _ => CloudMode::Auto,
                     };
+                }
+                "cloud_note" => s.cloud_note = val != "false" && val != "0",
+                "text_scale" => {
+                    if let Ok(p) = val.parse::<u32>() {
+                        s.text_scale = p.clamp(60, 300);
+                    }
                 }
                 "cloud_arc" => {
                     s.cloud_arc = match val {
@@ -218,9 +236,10 @@ impl AppSettings {
                         "frost" => BackdropPreset::ArcticFrost,
                         "none" | "raw" => {
                             s.frame_enabled = false;
-                            BackdropPreset::QuietGraphite
+                            BackdropPreset::Auto
                         }
-                        _ => BackdropPreset::QuietGraphite,
+                        "graphite" if !old_file => BackdropPreset::QuietGraphite,
+                        _ => BackdropPreset::Auto,
                     };
                 }
                 "frame_enabled" => s.frame_enabled = val != "false" && val != "0",
@@ -256,6 +275,13 @@ impl AppSettings {
                 _ => {}
             }
         }
+        if old_file {
+            for (slot, was) in [(0, Rgba::CORAL), (3, Rgba::CYAN)] {
+                if s.palette[slot] == was {
+                    s.palette[slot] = Rgba::PALETTE[slot];
+                }
+            }
+        }
         s
     }
 
@@ -283,11 +309,14 @@ impl AppSettings {
             ShapeStyle::FilledBox => "filled",
         };
         let text = match self.text_style {
+            TextNoteStyle::Auto => "auto",
+            TextNoteStyle::Light => "light",
             TextNoteStyle::Glass => "glass",
             TextNoteStyle::Plain => "plain",
             TextNoteStyle::Solid => "solid",
         };
         let cloud_mode = match self.cloud_mode {
+            CloudMode::Auto => "auto",
             CloudMode::Box => "box",
             CloudMode::Freehand => "freehand",
         };
@@ -299,6 +328,7 @@ impl AppSettings {
         let frame = match self.default_frame {
             BackdropPreset::MidnightSlate => "slate",
             BackdropPreset::ArcticFrost => "frost",
+            BackdropPreset::Auto => "auto",
             _ => "graphite",
         };
         let palette_csv = self
@@ -308,9 +338,11 @@ impl AppSettings {
             .collect::<Vec<_>>()
             .join(",");
         let body = format!(
-            "language={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\ninline_overlay={}\nhotkey_mods={}\nhotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
+            "settings_version=2\nlanguage={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ncloud_note={}\ntext_scale={}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\ninline_overlay={}\nhotkey_mods={}\nhotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
             self.language.code(),
             self.accent.code(),
+            self.cloud_note,
+            self.text_scale,
             self.frame_enabled,
             self.corner_radius as u32,
             self.annotation_shadow,
@@ -346,6 +378,8 @@ mod tests {
             text_style: TextNoteStyle::Plain,
             cloud_mode: CloudMode::Box,
             cloud_arc: CloudArcSize::Large,
+            cloud_note: false,
+            text_scale: 140,
             default_frame: BackdropPreset::MidnightSlate,
             frame_enabled: true,
             corner_radius: 24.0,
@@ -369,5 +403,33 @@ mod tests {
         for lang in Language::ALL {
             assert!(!lang.strings().dock_copy.is_empty());
         }
+    }
+    #[test]
+    fn settings_from_0_8_7_move_to_new_defaults_but_keep_choices() {
+        let tmp = std::env::temp_dir().join(format!("dahodo-shot-old-{}.ini", std::process::id()));
+        fs::write(
+            &tmp,
+            "palette=#FF5B3D,#F59E0B,#4ADE80,#123456,#C084FC,#F4F5F6,#181A20\ntext_style=glass\n\
+             cloud_mode=freehand\ncloud_arc=small\ndefault_frame=slate\narrow_style=dashed\n",
+        )
+        .unwrap();
+        let s = AppSettings::load_from(&tmp);
+        assert_eq!(s.palette[0], Rgba::RED);
+        assert_eq!(s.palette[3], Rgba::new(0x12, 0x34, 0x56, 255));
+        assert_eq!(s.text_style, TextNoteStyle::Auto);
+        assert_eq!(s.cloud_mode, CloudMode::Auto);
+        assert_eq!(s.cloud_arc, CloudArcSize::Small);
+        assert_eq!(s.default_frame, BackdropPreset::MidnightSlate);
+        assert_eq!(s.arrow_style, ArrowStyle::Dashed);
+
+        // Once saved by this version, picking the old look again must stick.
+        let mut picked = s.clone();
+        picked.text_style = TextNoteStyle::Glass;
+        picked.cloud_mode = CloudMode::Freehand;
+        picked.default_frame = BackdropPreset::QuietGraphite;
+        picked.palette[0] = Rgba::CORAL;
+        picked.save_to(&tmp).unwrap();
+        assert_eq!(AppSettings::load_from(&tmp), picked);
+        let _ = fs::remove_file(&tmp);
     }
 }

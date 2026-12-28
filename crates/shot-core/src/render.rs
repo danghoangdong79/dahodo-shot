@@ -13,10 +13,72 @@ use tiny_skia::{
 
 use crate::glyphs::draw_number;
 use crate::model::{
-    Annotation, ArrowStyle, BackdropPreset, BeautifyConfig, CloudArcSize, Document, ImageBuf,
+    Annotation, ArrowStyle, BackdropPreset, BeautifyConfig, CloudArcSize, Document, Edge, ImageBuf,
     PointF, RectI, Rgba, ShapeStyle, TextNoteStyle, default_arrow_ctrl, elbow_polyline,
     smooth_polyline,
 };
+
+/// Layers painted under a mark so it stands out: (vertical offset, extra width, colour).
+fn edge_layers(edge: Edge) -> Vec<(f32, f32, Color)> {
+    match edge {
+        Edge::None => vec![],
+        Edge::Shadow(k) => vec![
+            (3.0 * k, 4.2 * k, Color::from_rgba8(0, 0, 0, 46)),
+            (1.7 * k, 2.0 * k, Color::from_rgba8(0, 0, 0, 74)),
+        ],
+        Edge::Halo(k) => vec![(0.0, 2.5 * k, Color::from_rgba8(255, 255, 255, 235))],
+    }
+}
+
+fn underlay_stroke(
+    pm: &mut PixmapMut<'_>,
+    path: &Path,
+    width: f32,
+    dash: Option<StrokeDash>,
+    edge: Edge,
+) {
+    // A halo behind every dash would look like beads; one continuous band is calmer.
+    let dash = dash.filter(|_| !matches!(edge, Edge::Halo(_)));
+    for (dy, extra, color) in edge_layers(edge) {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        pm.stroke_path(
+            path,
+            &paint,
+            &Stroke {
+                width: width + extra,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                dash: dash.clone(),
+                ..Stroke::default()
+            },
+            Transform::from_translate(0.0, dy),
+            None,
+        );
+    }
+}
+
+fn underlay_fill(pm: &mut PixmapMut<'_>, path: &Path, edge: Edge) {
+    for (dy, extra, color) in edge_layers(edge) {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        let tf = Transform::from_translate(0.0, dy);
+        pm.fill_path(path, &paint, FillRule::Winding, tf, None);
+        let stroke = Stroke {
+            width: extra,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(path, &paint, &stroke, tf, None);
+    }
+}
 
 fn to_skia_color(c: Rgba) -> Color {
     Color::from_rgba8(c.r, c.g, c.b, c.a)
@@ -162,7 +224,7 @@ pub fn draw_shape_styled(
     color: Rgba,
     thickness: f32,
     style: ShapeStyle,
-    shadow: bool,
+    edge: Edge,
 ) {
     if w <= 1.0 || h <= 1.0 {
         return;
@@ -177,15 +239,6 @@ pub fn draw_shape_styled(
         return;
     };
 
-    if style == ShapeStyle::FilledBox {
-        let mut fill = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        fill.set_color(Color::from_rgba8(color.r, color.g, color.b, 56));
-        pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
-    }
-
     let dash = if style == ShapeStyle::DashedRect {
         StrokeDash::new(
             vec![(thickness * 2.8).max(8.0), (thickness * 2.0).max(6.0)],
@@ -195,27 +248,14 @@ pub fn draw_shape_styled(
         None
     };
 
-    if shadow {
-        for (oy, extra, alpha) in [(3.5, 4.5, 46u8), (2.0, 2.2, 72u8)] {
-            let mut sh = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            sh.set_color(Color::from_rgba8(0, 0, 0, alpha));
-            pm.stroke_path(
-                &path,
-                &sh,
-                &Stroke {
-                    width: thickness + extra,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    dash: dash.clone(),
-                    ..Stroke::default()
-                },
-                Transform::from_translate(0.0, oy),
-                None,
-            );
-        }
+    underlay_stroke(pm, &path, thickness, dash.clone(), edge);
+    if style == ShapeStyle::FilledBox {
+        let mut fill = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        fill.set_color(Color::from_rgba8(color.r, color.g, color.b, 56));
+        pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
     }
 
     let mut paint = Paint {
@@ -238,65 +278,6 @@ pub fn draw_shape_styled(
     );
 }
 
-/// Draw a studio-grade rounded frame with layered soft drop shadow and crisp rim.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_rect_styled(
-    pm: &mut PixmapMut<'_>,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-    color: Color,
-    thickness: f32,
-    shadow: bool,
-) {
-    if w <= 1.0 || h <= 1.0 {
-        return;
-    }
-    if shadow {
-        for (oy, extra, alpha) in [(3.5, 4.5, 46u8), (2.0, 2.2, 72u8)] {
-            if let Some(sp) = rounded_rect_path(x, y + oy, w, h, radius) {
-                let mut sh = Paint {
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                sh.set_color(Color::from_rgba8(0, 0, 0, alpha));
-                pm.stroke_path(
-                    &sp,
-                    &sh,
-                    &Stroke {
-                        width: thickness + extra,
-                        line_join: LineJoin::Round,
-                        ..Stroke::default()
-                    },
-                    Transform::identity(),
-                    None,
-                );
-            }
-        }
-    }
-
-    if let Some(path) = rounded_rect_path(x, y, w, h, radius) {
-        let mut paint = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        paint.set_color(color);
-        pm.stroke_path(
-            &path,
-            &paint,
-            &Stroke {
-                width: thickness,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
 /// Fast 2-pass separable box blur over a rectangular region of a premultiplied Pixmap,
 /// clipped to a rounded rectangle, to render real Frosted Glass cards over live screenshot pixels.
 #[allow(clippy::too_many_arguments)]
@@ -309,6 +290,7 @@ fn draw_frosted_glass_backdrop(
     radius: f32,
     accent: Rgba,
     shadow: bool,
+    k: f32,
 ) {
     let pw = pm.width() as i32;
     let ph = pm.height() as i32;
@@ -323,17 +305,7 @@ fn draw_frosted_glass_backdrop(
     }
 
     if shadow {
-        for (oy, alpha) in [(5.0f32, 46u8), (2.5f32, 68u8)] {
-            if let Some(sh) = rounded_rect_path(x as f32, y as f32 + oy, w as f32, h as f32, radius)
-            {
-                let mut sp = Paint {
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                sp.set_color(Color::from_rgba8(0, 0, 0, alpha));
-                pm.fill_path(&sh, &sp, FillRule::Winding, Transform::identity(), None);
-            }
-        }
+        draw_card_shadow(pm, x as f32, y as f32, w as f32, h as f32, radius, k, true);
     }
 
     let stride = pw as usize;
@@ -345,7 +317,7 @@ fn draw_frosted_glass_backdrop(
         patch[d_off..d_off + rw * 4].copy_from_slice(&src_all[s_off..s_off + rw * 4]);
     }
 
-    let rad = 8i32;
+    let rad = (8.0 * k).round() as i32;
     let mut tmp = vec![0u8; rw * rh * 4];
     for _pass in 0..2 {
         for row in 0..rh {
@@ -422,35 +394,40 @@ fn draw_frosted_glass_backdrop(
             &clip_path,
             &rim,
             &Stroke {
-                width: 1.2,
+                width: 1.2 * k,
                 ..Stroke::default()
             },
             Transform::identity(),
             None,
         );
 
-        let bar_w = ((h as f32) * 0.09).clamp(3.0, 5.0);
-        let bar_m = ((h as f32) * 0.22).clamp(6.0, 12.0);
-        if let Some(bar) = rounded_rect_path(
-            x as f32 + bar_w * 1.3,
-            y as f32 + bar_m,
-            bar_w,
-            (h as f32 - bar_m * 2.0).max(8.0),
-            bar_w * 0.5,
-        ) {
-            let mut ap = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            ap.set_color(to_skia_color(accent));
-            pm.fill_path(&bar, &ap, FillRule::Winding, Transform::identity(), None);
-        }
+        draw_accent_bar(pm, x as f32, y as f32, h as f32, accent, k);
     }
 }
 
-/// Build clockwise cubic Bezier scallops around a rectangle for an AutoCAD/Bluebeam-grade
-/// Revision Cloud (`Khoanh mây`). Shared between `shot-core` (tiny-skia export) and `shot-win`
-/// (GPU Direct2D live preview) so export matches preview pixel-for-pixel.
+/// Colour stripe on the left of dark note cards.
+fn draw_accent_bar(pm: &mut Pixmap, x: f32, y: f32, h: f32, accent: Rgba, k: f32) {
+    let bar_w = (h * 0.09).clamp(3.0 * k, 5.0 * k);
+    let bar_m = (h * 0.22).clamp(6.0 * k, 12.0 * k);
+    if let Some(bar) = rounded_rect_path(
+        x + bar_w * 1.3,
+        y + bar_m,
+        bar_w,
+        (h - bar_m * 2.0).max(8.0),
+        bar_w * 0.5,
+    ) {
+        let mut ap = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        ap.set_color(to_skia_color(accent));
+        pm.fill_path(&bar, &ap, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// Scallops around a rectangle for an AutoCAD/Bluebeam-grade Revision Cloud (`Khoanh mây`): whole
+/// puffs along each side plus one puff wrapping every corner. Shared between `shot-core` (export)
+/// and `shot-win` (Direct2D live preview) so both match.
 pub fn build_cloud_scallops(
     x: f32,
     y: f32,
@@ -458,43 +435,45 @@ pub fn build_cloud_scallops(
     h: f32,
     arc_len: f32,
 ) -> (PointF, Vec<(PointF, PointF, PointF)>) {
-    let start = PointF::new(x, y);
     if w <= 2.0 || h <= 2.0 {
-        return (start, Vec::new());
+        return (PointF::new(x, y), Vec::new());
     }
-    let step_target = arc_len.max(12.0);
-    let edges = [
-        (PointF::new(x, y), PointF::new(x + w, y), (0.0f32, -1.0f32)),
-        (PointF::new(x + w, y), PointF::new(x + w, y + h), (1.0, 0.0)),
-        (PointF::new(x + w, y + h), PointF::new(x, y + h), (0.0, 1.0)),
-        (PointF::new(x, y + h), PointF::new(x, y), (-1.0, 0.0)),
+    let r = (arc_len * std::f32::consts::FRAC_1_SQRT_2)
+        .min(w * 0.3)
+        .min(h * 0.3);
+    let nx = ((w - r * 2.0) / arc_len).round().max(1.0) as usize;
+    let ny = ((h - r * 2.0) / arc_len).round().max(1.0) as usize;
+    let (x1, y1) = (x + w, y + h);
+    let start = PointF::new(x + r, y);
+    let sides = [
+        (start, PointF::new(x1 - r, y), nx),
+        (PointF::new(x1, y + r), PointF::new(x1, y1 - r), ny),
+        (PointF::new(x1 - r, y1), PointF::new(x + r, y1), nx),
+        (PointF::new(x, y1 - r), PointF::new(x, y + r), ny),
     ];
-    let mut segs = Vec::with_capacity(32);
-    for (p0, p1, (nx, ny)) in edges {
-        let edx = p1.x - p0.x;
-        let edy = p1.y - p0.y;
-        let elen = (edx * edx + edy * edy).sqrt();
-        if elen < 1.0 {
-            continue;
+    let mut segs = Vec::with_capacity((nx + ny) * 2 + 4);
+    for (i, (a, b, n)) in sides.into_iter().enumerate() {
+        for k in 0..n {
+            segs.push(scallop(
+                a.lerp(b, k as f32 / n as f32),
+                a.lerp(b, (k + 1) as f32 / n as f32),
+                1.0,
+            ));
         }
-        let ux = edx / elen;
-        let uy = edy / elen;
-        let n = (elen / step_target).round().max(2.0) as usize;
-        let seg = elen / n as f32;
-        let bulge = (seg * 0.44).clamp(5.0, 32.0);
-        let inset = seg * 0.12;
-        for i in 0..n {
-            let a = PointF::new(p0.x + ux * (seg * i as f32), p0.y + uy * (seg * i as f32));
-            let b = PointF::new(
-                p0.x + ux * (seg * (i + 1) as f32),
-                p0.y + uy * (seg * (i + 1) as f32),
-            );
-            let c1 = PointF::new(a.x + ux * inset + nx * bulge, a.y + uy * inset + ny * bulge);
-            let c2 = PointF::new(b.x - ux * inset + nx * bulge, b.y - uy * inset + ny * bulge);
-            segs.push((c1, c2, b));
-        }
+        segs.push(scallop(b, sides[(i + 1) % 4].0, 1.0));
     }
     (start, segs)
+}
+
+/// One outward puff from `a` to `b` (`sign` = 1 for clockwise outlines, -1 for the other way).
+fn scallop(a: PointF, b: PointF, sign: f32) -> (PointF, PointF, PointF) {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let (ox, oy) = (dy * sign * 0.44, -dx * sign * 0.44);
+    (
+        PointF::new(a.x + dx * 0.08 + ox, a.y + dy * 0.08 + oy),
+        PointF::new(b.x - dx * 0.08 + ox, b.y - dy * 0.08 + oy),
+        b,
+    )
 }
 
 /// Build AutoCAD `REVCLOUD`-style uniform outward cubic Bezier scallops along an arbitrary
@@ -511,7 +490,7 @@ pub fn build_freehand_cloud_scallops(
             Vec::new(),
         );
     }
-    let step_target = arc_len.max(14.0);
+    let step_target = arc_len.max(6.0);
 
     // Build full polyline (closing back to points[0] when closed or when >= 3 points)
     let mut ring: Vec<PointF> = Vec::with_capacity(points.len() + 1);
@@ -580,36 +559,21 @@ pub fn build_freehand_cloud_scallops(
     for w in verts.windows(2) {
         let a = w[0];
         let b = w[1];
-        let edx = b.x - a.x;
-        let edy = b.y - a.y;
-        let elen = (edx * edx + edy * edy).sqrt();
-        if elen < 1.5 {
-            continue;
+        if a.dist(b) >= 1.5 {
+            segs.push(scallop(a, b, sign));
         }
-        let ux = edx / elen;
-        let uy = edy / elen;
-        let nx = uy * sign;
-        let ny = -ux * sign;
-        let bulge = (elen * 0.44).clamp(5.0, 32.0);
-        let inset = elen * 0.12;
-        let c1 = PointF::new(a.x + ux * inset + nx * bulge, a.y + uy * inset + ny * bulge);
-        let c2 = PointF::new(b.x - ux * inset + nx * bulge, b.y - uy * inset + ny * bulge);
-        segs.push((c1, c2, b));
     }
     (verts[0], segs)
 }
 
-/// Draw a Freehand Revision Cloud (`Khoanh mây tự do`) with optional soft 2-layer drop shadow.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_freehand_cloud_styled(
+/// Stroke a Revision Cloud outline built by one of the two scallop builders.
+fn draw_cloud_outline(
     pm: &mut PixmapMut<'_>,
-    points: &[PointF],
-    arc_len: f32,
+    (start, segs): (PointF, Vec<(PointF, PointF, PointF)>),
     color: Color,
     thickness: f32,
-    shadow: bool,
+    edge: Edge,
 ) {
-    let (start, segs) = build_freehand_cloud_scallops(points, arc_len, true);
     if segs.is_empty() {
         return;
     }
@@ -622,29 +586,7 @@ pub fn draw_freehand_cloud_styled(
     let Some(path) = pb.finish() else {
         return;
     };
-
-    if shadow {
-        for (oy, extra, alpha) in [(3.5, 4.2, 44u8), (1.8, 2.0, 74u8)] {
-            let mut sh = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            sh.set_color(Color::from_rgba8(0, 0, 0, alpha));
-            pm.stroke_path(
-                &path,
-                &sh,
-                &Stroke {
-                    width: thickness + extra,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                },
-                Transform::from_translate(0.0, oy),
-                None,
-            );
-        }
-    }
-
+    underlay_stroke(pm, &path, thickness, None, edge);
     let mut paint = Paint {
         anti_alias: true,
         ..Paint::default()
@@ -654,7 +596,7 @@ pub fn draw_freehand_cloud_styled(
         &path,
         &paint,
         &Stroke {
-            width: thickness.max(2.4),
+            width: thickness,
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
@@ -664,72 +606,32 @@ pub fn draw_freehand_cloud_styled(
     );
 }
 
-/// Draw a crisp Revision Cloud (`Khoanh mây`) with optional soft 2-layer drop shadow.
+/// Soft shadow under a note card: navy, low contrast, no hard rim.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_cloud_styled(
-    pm: &mut PixmapMut<'_>,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    arc_len: f32,
-    color: Color,
-    thickness: f32,
-    shadow: bool,
-) {
-    let (start, segs) = build_cloud_scallops(x, y, w, h, arc_len);
-    if segs.is_empty() {
-        return;
-    }
-    let mut pb = PathBuilder::new();
-    pb.move_to(start.x, start.y);
-    for (c1, c2, end) in segs {
-        pb.cubic_to(c1.x, c1.y, c2.x, c2.y, end.x, end.y);
-    }
-    pb.close();
-    let Some(path) = pb.finish() else {
-        return;
-    };
-
-    if shadow {
-        for (oy, extra, alpha) in [(3.5, 4.2, 44u8), (1.8, 2.0, 74u8)] {
-            let mut sh = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            sh.set_color(Color::from_rgba8(0, 0, 0, alpha));
-            pm.stroke_path(
-                &path,
-                &sh,
-                &Stroke {
-                    width: thickness + extra,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                },
-                Transform::from_translate(0.0, oy),
-                None,
-            );
-        }
-    }
-
+fn draw_card_shadow(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rad: f32, k: f32, dark: bool) {
     let mut paint = Paint {
         anti_alias: true,
         ..Paint::default()
     };
-    paint.set_color(color);
-    pm.stroke_path(
-        &path,
-        &paint,
-        &Stroke {
-            width: thickness.max(2.4),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        },
-        Transform::identity(),
-        None,
-    );
+    paint.set_color(if dark {
+        Color::from_rgba8(0, 0, 0, 7)
+    } else {
+        Color::from_rgba8(11, 18, 32, 5)
+    });
+    for i in 0..12 {
+        let s = i as f32 * 0.5 * k;
+        if let Some(path) =
+            rounded_rect_path(x - s, y - s + 2.0 * k, w + s * 2.0, h + s * 2.0, rad + s)
+        {
+            pm.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
 }
 
 fn build_concave_head(tip: PointF, ux: f32, uy: f32, head_len: f32, head_w: f32) -> Option<Path> {
@@ -764,7 +666,7 @@ pub fn draw_arrow_styled(
     color: Color,
     thickness: f32,
     style: ArrowStyle,
-    shadow: bool,
+    edge: Edge,
 ) {
     let dx = end.x - start.x;
     let dy = end.y - start.y;
@@ -845,22 +747,8 @@ pub fn draw_arrow_styled(
                 line_join: LineJoin::Round,
                 ..Stroke::default()
             };
-            if shadow {
-                let mut sh = Paint {
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                sh.set_color(Color::from_rgba8(0, 0, 0, 88));
-                let sh_st = Stroke {
-                    width: thickness + 3.4,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                let tf = Transform::from_translate(0.0, 2.8);
-                pm.stroke_path(&shaft, &sh, &sh_st, tf, None);
-                pm.fill_path(&head, &sh, FillRule::Winding, tf, None);
-            }
+            underlay_stroke(pm, &shaft, thickness, None, edge);
+            underlay_fill(pm, &head, edge);
             let mut paint = Paint {
                 anti_alias: true,
                 ..Paint::default()
@@ -888,25 +776,7 @@ pub fn draw_arrow_styled(
             pb.line_to(end.x, end.y);
         }
         if let Some(path) = pb.finish() {
-            if shadow {
-                let mut sh = Paint {
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                sh.set_color(Color::from_rgba8(0, 0, 0, 90));
-                pm.stroke_path(
-                    &path,
-                    &sh,
-                    &Stroke {
-                        width: thickness + 3.0,
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        ..Stroke::default()
-                    },
-                    Transform::from_translate(0.0, 2.2),
-                    None,
-                );
-            }
+            underlay_stroke(pm, &path, thickness, None, edge);
             let mut paint = Paint {
                 anti_alias: true,
                 ..Paint::default()
@@ -1001,27 +871,9 @@ pub fn draw_arrow_styled(
         };
 
         if let Some(shaft) = shaft_pb.finish() {
-            if shadow {
-                let mut sh = Paint {
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                sh.set_color(Color::from_rgba8(0, 0, 0, 86));
-                let sh_st = Stroke {
-                    width: thickness + 3.2,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    dash,
-                    ..Stroke::default()
-                };
-                let tf = Transform::from_translate(0.0, 2.6);
-                pm.stroke_path(&shaft, &sh, &sh_st, tf, None);
-                if let Some(ref h) = head_end {
-                    pm.fill_path(h, &sh, FillRule::Winding, tf, None);
-                }
-                if let Some(ref h) = head_start {
-                    pm.fill_path(h, &sh, FillRule::Winding, tf, None);
-                }
+            underlay_stroke(pm, &shaft, thickness, dash, edge);
+            for h in [&head_end, &head_start].into_iter().flatten() {
+                underlay_fill(pm, h, edge);
             }
             let mut paint = Paint {
                 anti_alias: true,
@@ -1083,22 +935,8 @@ pub fn draw_arrow_styled(
         };
 
         if let (Some(shaft), Some(head)) = (shaft_pb.finish(), head_pb.finish()) {
-            if shadow {
-                let mut sh = Paint {
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                sh.set_color(Color::from_rgba8(0, 0, 0, 88));
-                let sh_st = Stroke {
-                    width: thickness + 3.4,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                let tf = Transform::from_translate(0.0, 2.8);
-                pm.stroke_path(&shaft, &sh, &sh_st, tf, None);
-                pm.fill_path(&head, &sh, FillRule::Winding, tf, None);
-            }
+            underlay_stroke(pm, &shaft, thickness, None, edge);
+            underlay_fill(pm, &head, edge);
             let mut paint = Paint {
                 anti_alias: true,
                 ..Paint::default()
@@ -1152,34 +990,7 @@ pub fn draw_arrow_styled(
             pb.close();
 
             if let Some(path) = pb.finish() {
-                if shadow {
-                    for (oy, sw, alpha) in [(3.5, 4.5, 48u8), (1.8, 2.2, 82u8)] {
-                        let mut sh = Paint {
-                            anti_alias: true,
-                            ..Paint::default()
-                        };
-                        sh.set_color(Color::from_rgba8(0, 0, 0, alpha));
-                        pm.fill_path(
-                            &path,
-                            &sh,
-                            FillRule::Winding,
-                            Transform::from_translate(0.0, oy),
-                            None,
-                        );
-                        pm.stroke_path(
-                            &path,
-                            &sh,
-                            &Stroke {
-                                width: sw,
-                                line_join: LineJoin::Round,
-                                line_cap: LineCap::Round,
-                                ..Stroke::default()
-                            },
-                            Transform::from_translate(0.0, oy * 0.5),
-                            None,
-                        );
-                    }
-                }
+                underlay_fill(pm, &path, edge);
                 let mut fill = Paint {
                     anti_alias: true,
                     ..Paint::default()
@@ -1192,7 +1003,14 @@ pub fn draw_arrow_styled(
     }
 }
 
-fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
+/// Corner radius of a note card, shared with the live typing preview.
+pub fn note_radius(font_px: i32, k: f32) -> f32 {
+    (font_px as f32 * 0.45).clamp(7.0 * k, 13.0 * k)
+}
+
+fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, doc: &Document) {
+    let k = doc.mark_scale;
+    let edge = doc.edge_for(ann.bounds());
     match ann {
         Annotation::Blur { .. } => {
             // Applied directly to source pixels prior to vector pass.
@@ -1203,7 +1021,7 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
                 return;
             }
             if let Some(path) =
-                rounded_rect_path(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0)
+                rounded_rect_path(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 5.0 * k)
             {
                 let mut fill = Paint::default();
                 fill.set_color(Color::from_rgba8(color.r, color.g, color.b, 118));
@@ -1217,7 +1035,7 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
                     &path,
                     &rim,
                     &Stroke {
-                        width: 1.5,
+                        width: 1.4 * k,
                         ..Stroke::default()
                     },
                     Transform::identity(),
@@ -1240,25 +1058,7 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
                 pb.line_to(p.x, p.y);
             }
             if let Some(path) = pb.finish() {
-                if shadow {
-                    let mut halo = Paint {
-                        anti_alias: true,
-                        ..Paint::default()
-                    };
-                    halo.set_color(Color::from_rgba8(0, 0, 0, 95));
-                    pm.stroke_path(
-                        &path,
-                        &halo,
-                        &Stroke {
-                            width: thickness + 3.2,
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Stroke::default()
-                        },
-                        Transform::from_translate(0.0, 2.2),
-                        None,
-                    );
-                }
+                underlay_stroke(&mut pm.as_mut(), &path, *thickness, None, edge);
 
                 let mut paint = Paint {
                     anti_alias: true,
@@ -1296,11 +1096,11 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
                 r.y as f32,
                 r.w as f32,
                 r.h as f32,
-                10.0,
+                8.0 * k,
                 *color,
                 *thickness,
                 *style,
-                shadow,
+                edge,
             );
         }
         Annotation::Cloud {
@@ -1308,42 +1108,31 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
             color,
             thickness,
             arc_size,
+            ..
         } => {
             let r = rect.clamp(pm.width(), pm.height());
             if r.is_empty() {
                 return;
             }
-            let mut pm_mut = pm.as_mut();
-            draw_cloud_styled(
-                &mut pm_mut,
-                r.x as f32,
-                r.y as f32,
-                r.w as f32,
-                r.h as f32,
-                arc_size.arc_px(),
-                to_skia_color(*color),
-                *thickness,
-                shadow,
-            );
+            let (x, y, w, h) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+            let puffs = build_cloud_scallops(x, y, w, h, arc_size.arc_px(k, w, h));
+            let color = to_skia_color(*color);
+            draw_cloud_outline(&mut pm.as_mut(), puffs, color, *thickness, edge);
         }
         Annotation::CloudFreehand {
             points,
             color,
             thickness,
             arc_size,
+            ..
         } => {
             if points.len() < 3 {
                 return;
             }
-            let mut pm_mut = pm.as_mut();
-            draw_freehand_cloud_styled(
-                &mut pm_mut,
-                points,
-                arc_size.arc_px(),
-                to_skia_color(*color),
-                *thickness,
-                shadow,
-            );
+            let (_, _, w, h) = ann.bounds();
+            let puffs = build_freehand_cloud_scallops(points, arc_size.arc_px(k, w, h), true);
+            let color = to_skia_color(*color);
+            draw_cloud_outline(&mut pm.as_mut(), puffs, color, *thickness, edge);
         }
         Annotation::Arrow {
             start,
@@ -1362,7 +1151,7 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
                 to_skia_color(*color),
                 *thickness,
                 *style,
-                shadow,
+                edge,
             );
         }
         Annotation::Step {
@@ -1372,14 +1161,7 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
             radius,
         } => {
             if let Some(circle) = PathBuilder::from_circle(pos.x, pos.y, *radius) {
-                if shadow
-                    && let Some(sh) = PathBuilder::from_circle(pos.x, pos.y + 3.0, *radius + 1.8)
-                {
-                    let mut sp = Paint::default();
-                    sp.set_color(Color::from_rgba8(0, 0, 0, 115));
-                    sp.anti_alias = true;
-                    pm.fill_path(&sh, &sp, FillRule::Winding, Transform::identity(), None);
-                }
+                underlay_fill(&mut pm.as_mut(), &circle, edge);
 
                 let mut fill = Paint::default();
                 fill.set_color(to_skia_color(*color));
@@ -1396,10 +1178,12 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
                 rim.set_color(Color::from_rgba8(255, 255, 255, 200));
                 rim.anti_alias = true;
                 let stroke = Stroke {
-                    width: 2.0,
+                    width: 1.6 * k,
                     ..Stroke::default()
                 };
-                pm.stroke_path(&circle, &rim, &stroke, Transform::identity(), None);
+                if !matches!(edge, Edge::Halo(_)) {
+                    pm.stroke_path(&circle, &rim, &stroke, Transform::identity(), None);
+                }
 
                 let fg = if color.is_bright() {
                     Color::from_rgba8(13, 14, 16, 255)
@@ -1414,6 +1198,7 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
             color,
             font_px,
             style,
+            link,
             pill_w,
             pill_h,
             pill_rgba,
@@ -1425,79 +1210,70 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, shadow: bool) {
             {
                 return;
             }
-            let rad = ((*font_px as f32) * 0.42).clamp(8.0, 14.0);
+            if let Some(l) = doc.leader(*link, ann.bounds()) {
+                draw_arrow_styled(
+                    &mut pm.as_mut(),
+                    l.start,
+                    l.end,
+                    Some(l.ctrl),
+                    to_skia_color(l.color),
+                    l.thickness,
+                    ArrowStyle::Sleek,
+                    edge,
+                );
+            }
+            let (x, y, w, h) = (pos.x, pos.y, *pill_w as f32, *pill_h as f32);
+            let rad = note_radius(*font_px, k);
+            let shadow = doc.annotation_shadow;
             match style {
-                TextNoteStyle::Glass => {
+                TextNoteStyle::Glass | TextNoteStyle::Auto => {
                     draw_frosted_glass_backdrop(
                         pm,
-                        pos.x.round() as i32,
-                        pos.y.round() as i32,
+                        x.round() as i32,
+                        y.round() as i32,
                         *pill_w as i32,
                         *pill_h as i32,
                         rad,
                         *color,
                         shadow,
+                        k,
                     );
                 }
-                TextNoteStyle::Solid => {
-                    if shadow
-                        && let Some(sh_path) = rounded_rect_path(
-                            pos.x,
-                            pos.y + 4.0,
-                            *pill_w as f32,
-                            *pill_h as f32,
-                            rad,
-                        )
-                    {
-                        let mut sp = Paint {
-                            anti_alias: true,
-                            ..Paint::default()
-                        };
-                        sp.set_color(Color::from_rgba8(0, 0, 0, 105));
-                        pm.fill_path(
-                            &sh_path,
-                            &sp,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
+                TextNoteStyle::Solid | TextNoteStyle::Light => {
+                    let light = *style == TextNoteStyle::Light;
+                    if shadow {
+                        draw_card_shadow(pm, x, y, w, h, rad, k, !light);
                     }
-                    if let Some(card) =
-                        rounded_rect_path(pos.x, pos.y, *pill_w as f32, *pill_h as f32, rad)
-                    {
+                    let (fill, rim, rim_w) = if light {
+                        (Rgba::new(255, 255, 255, 255), *color, 1.6 * k)
+                    } else {
+                        (
+                            Rgba::new(18, 20, 25, 246),
+                            Rgba::new(255, 255, 255, 40),
+                            1.2 * k,
+                        )
+                    };
+                    if let Some(card) = rounded_rect_path(x, y, w, h, rad) {
                         let mut p = Paint {
                             anti_alias: true,
                             ..Paint::default()
                         };
-                        p.set_color(Color::from_rgba8(18, 20, 25, 246));
+                        p.set_color(to_skia_color(fill));
                         pm.fill_path(&card, &p, FillRule::Winding, Transform::identity(), None);
-                        p.set_color(Color::from_rgba8(255, 255, 255, 40));
+                        p.set_color(to_skia_color(rim));
                         pm.stroke_path(
                             &card,
                             &p,
                             &Stroke {
-                                width: 1.2,
+                                width: rim_w,
                                 ..Stroke::default()
                             },
                             Transform::identity(),
                             None,
                         );
                     }
-                    let bar_w = ((*pill_h as f32) * 0.09).clamp(3.0, 5.0);
-                    let bar_m = ((*pill_h as f32) * 0.22).clamp(6.0, 12.0);
-                    if let Some(bar) = rounded_rect_path(
-                        pos.x + bar_w * 1.3,
-                        pos.y + bar_m,
-                        bar_w,
-                        (*pill_h as f32 - bar_m * 2.0).max(8.0),
-                        bar_w * 0.5,
-                    ) {
-                        let mut ap = Paint {
-                            anti_alias: true,
-                            ..Paint::default()
-                        };
-                        ap.set_color(to_skia_color(*color));
-                        pm.fill_path(&bar, &ap, FillRule::Winding, Transform::identity(), None);
+                    if !light {
+                        draw_accent_bar(pm, x, y, h, *color, k);
                     }
                 }
                 TextNoteStyle::Plain => {}
@@ -1533,10 +1309,10 @@ pub fn render_annotated(doc: &Document, preview: Option<&Annotation>) -> ImageBu
     // Pass 2: Crisp anti-aliased vector annotations
     let mut pm = image_to_pixmap(&base);
     for ann in &doc.annotations {
-        draw_annotation(&mut pm, ann, doc.annotation_shadow);
+        draw_annotation(&mut pm, ann, doc);
     }
     if let Some(ann) = preview {
-        draw_annotation(&mut pm, ann, doc.annotation_shadow);
+        draw_annotation(&mut pm, ann, doc);
     }
     pixmap_to_image(&pm)
 }
@@ -1547,7 +1323,7 @@ fn fill_backdrop(pm: &mut Pixmap, preset: BackdropPreset) {
     let rect = Rect::from_xywh(0.0, 0.0, w, h).unwrap();
 
     let (c0, c1, c2, accent) = match preset {
-        BackdropPreset::QuietGraphite => (
+        BackdropPreset::Auto | BackdropPreset::QuietGraphite => (
             Color::from_rgba8(28, 31, 38, 255),
             Color::from_rgba8(16, 18, 22, 255),
             Color::from_rgba8(11, 12, 15, 255),
@@ -1572,9 +1348,9 @@ fn fill_backdrop(pm: &mut Pixmap, preset: BackdropPreset) {
             Color::from_rgba8(212, 184, 134, 52),
         ),
         BackdropPreset::ArcticFrost => (
-            Color::from_rgba8(232, 237, 245, 255),
-            Color::from_rgba8(208, 217, 230, 255),
-            Color::from_rgba8(186, 198, 215, 255),
+            Color::from_rgba8(240, 243, 248, 255),
+            Color::from_rgba8(230, 235, 243, 255),
+            Color::from_rgba8(216, 223, 234, 255),
             Color::from_rgba8(255, 255, 255, 110),
         ),
         BackdropPreset::None => return,
@@ -1600,13 +1376,16 @@ fn fill_backdrop(pm: &mut Pixmap, preset: BackdropPreset) {
     }
 
     // Soft studio radial highlight from upper-left
+    let mut faded = accent;
+    faded.set_alpha(0.0);
     if let Some(rad) = RadialGradient::new(
         Point::from_xy(w * 0.22, h * 0.16),
         Point::from_xy(w * 0.22, h * 0.16),
         w.max(h) * 0.72,
         vec![
             GradientStop::new(0.0, accent),
-            GradientStop::new(1.0, Color::from_rgba8(0, 0, 0, 0)),
+            // Fade out in the same colour; fading to black greys out light backdrops.
+            GradientStop::new(1.0, faded),
         ],
         SpreadMode::Pad,
         Transform::identity(),
@@ -1619,32 +1398,56 @@ fn fill_backdrop(pm: &mut Pixmap, preset: BackdropPreset) {
     }
 }
 
-/// Draw a layered soft shadow beneath the rounded screenshot card (fast & smooth).
-fn draw_soft_shadow(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: u32) {
-    let steps = 8u32;
-    let max_spread = blur.max(8) as f32;
-    for i in (0..steps).rev() {
-        let t = (i + 1) as f32 / steps as f32;
-        let spread = max_spread * t;
-        let oy = 6.0 + max_spread * 0.45 * t;
-        let alpha = ((1.0 - t * 0.82) * 34.0).round() as u8;
-        if let Some(path) = rounded_rect_path(
-            x - spread * 0.6,
-            y + oy - spread * 0.4,
-            w + spread * 1.2,
-            h + spread * 0.9,
-            radius + spread * 0.5,
-        ) {
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(0, 0, 0, alpha));
-            paint.anti_alias = true;
-            pm.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+/// Shadow beneath the framed card: a wide ambient fall-off plus a tight contact line, computed
+/// from the distance to the card so there are no bands, even on a light backdrop.
+fn draw_soft_shadow(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, cfg: &BeautifyConfig) {
+    let light = cfg.preset == BackdropPreset::ArcticFrost;
+    let blur = cfg.shadow_blur.max(8) as f32;
+    let tint = if light { [11.0, 18.0, 32.0] } else { [0.0; 3] };
+    let layers = if light {
+        [
+            (blur * 1.5, blur * 0.50, 0.13),
+            (blur * 0.30, blur * 0.08, 0.07),
+        ]
+    } else {
+        [
+            (blur * 1.5, blur * 0.45, 0.55),
+            (blur * 0.30, blur * 0.10, 0.30),
+        ]
+    };
+    let reach = (blur * 2.4).ceil();
+    let (pw, ph) = (pm.width() as usize, pm.height() as usize);
+    let clip = |v: f32, max: usize| (v.max(0.0) as usize).min(max);
+    let (x0, x1) = (clip(x - reach, pw), clip(x + w + reach, pw));
+    let (y0, y1) = (clip(y - reach, ph), clip(y + h + reach, ph));
+    let r = cfg.radius;
+    // The card itself hides everything away from its rounded corners.
+    let (in_x0, in_x1) = (x + r + 1.0, x + w - r - 1.0);
+    let (in_y0, in_y1) = (y + r + 1.0, y + h - r - 1.0);
+    let data = pm.data_mut();
+    for py in y0..y1 {
+        let fy = py as f32 + 0.5;
+        let mut px = x0;
+        while px < x1 {
+            let fx = px as f32 + 0.5;
+            if fy > in_y0 && fy < in_y1 && fx > in_x0 && fx < in_x1 {
+                px = in_x1.ceil() as usize;
+                continue;
+            }
+            let mut keep = 1.0;
+            for (spread, dy, strength) in layers {
+                let qx = (fx - (x + w * 0.5)).abs() - (w * 0.5 - r);
+                let qy = (fy - dy - (y + h * 0.5)).abs() - (h * 0.5 - r);
+                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                let t = (1.0 - (d + spread * 0.35) / (spread * 1.35)).clamp(0.0, 1.0);
+                keep *= 1.0 - strength * t * t * (3.0 - 2.0 * t);
+            }
+            let o = (py * pw + px) * 4;
+            for c in 0..3 {
+                let v = data[o + c] as f32;
+                data[o + c] = (tint[c] + (v - tint[c]) * keep).round() as u8;
+            }
+            px += 1;
         }
     }
 }
@@ -1675,8 +1478,7 @@ impl BackdropCache {
             oy as f32,
             src_w as f32,
             src_h as f32,
-            cfg.radius,
-            cfg.shadow_blur,
+            &cfg,
         );
         let mut mask = Mask::new(out_w.max(1), out_h.max(1)).expect("valid clip mask");
         let clip_path =
@@ -1716,7 +1518,11 @@ impl BackdropCache {
             );
             if self.cfg.rim_light {
                 let mut rim = Paint::default();
-                rim.set_color(Color::from_rgba8(255, 255, 255, 42));
+                rim.set_color(if self.cfg.preset == BackdropPreset::ArcticFrost {
+                    Color::from_rgba8(11, 18, 32, 20)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 42)
+                });
                 rim.anti_alias = true;
                 let stroke = Stroke {
                     width: 1.4,
@@ -1913,6 +1719,7 @@ pub fn make_demo_document() -> Document {
     });
     // 2. Revision Cloud callout around middle KPI card
     doc.push(Annotation::Cloud {
+        id: 1,
         rect: RectI {
             x: 334,
             y: 80,
@@ -2098,6 +1905,7 @@ mod tests {
             color: Rgba::LIME,
             font_px: 20,
             style: TextNoteStyle::Glass,
+            link: 0,
             pill_w: pill.width,
             pill_h: pill.height,
             pill_rgba: pill.data,
@@ -2138,6 +1946,7 @@ mod tests {
         let mut doc = Document::new(ImageBuf::new_solid(240, 180, Rgba::new(14, 16, 20, 255)));
         doc.beautify.enabled = false;
         let mut cloud = Annotation::Cloud {
+            id: 1,
             rect: RectI {
                 x: 40,
                 y: 40,
@@ -2201,6 +2010,7 @@ mod tests {
         let mut doc = Document::new(ImageBuf::new_solid(240, 180, Rgba::new(14, 16, 20, 255)));
         doc.beautify.enabled = false;
         doc.push(Annotation::CloudFreehand {
+            id: 1,
             points: ccw_pts,
             color: Rgba::CORAL,
             thickness: 3.5,
@@ -2297,5 +2107,108 @@ mod tests {
         assert!(sm.len() > raw.len());
         assert_eq!(sm.first(), raw.first());
         assert_eq!(sm.last(), raw.last());
+    }
+    fn circle(n: usize, turn: f32, shake: f32) -> Vec<PointF> {
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / (n - 1) as f32 * turn * std::f32::consts::TAU;
+                let r = 100.0 + if i % 2 == 0 { shake } else { -shake };
+                PointF::new(300.0 + r * t.cos(), 200.0 + r * t.sin())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cloud_gesture_tells_box_from_loop() {
+        use crate::model::{CloudMode, CloudShape, read_cloud_gesture};
+
+        let read = |p: &[PointF], mode| read_cloud_gesture(p, p[0], p[p.len() - 1], mode, 30.0);
+        let line = |pts: &[(f32, f32)]| -> Vec<PointF> {
+            let v: Vec<PointF> = pts.iter().map(|&(x, y)| PointF::new(x, y)).collect();
+            v.windows(2)
+                .flat_map(|w| (0..10).map(move |i| w[0].lerp(w[1], i as f32 / 9.0)))
+                .collect()
+        };
+        let boxes = [
+            line(&[(20.0, 20.0), (220.0, 140.0)]),
+            line(&[(20.0, 20.0), (220.0, 30.0), (220.0, 140.0)]), // across, then down
+            line(&[(20.0, 20.0), (260.0, 200.0), (240.0, 130.0)]), // overshoot, come back
+        ];
+        for b in &boxes {
+            assert!(matches!(read(b, CloudMode::Auto), CloudShape::Box(_)));
+        }
+        // Unfinished, exact and overlapping loops all count as going round.
+        for turn in [0.6, 0.8, 1.0, 1.15] {
+            let p = circle(80, turn, 0.0);
+            assert!(
+                matches!(read(&p, CloudMode::Auto), CloudShape::Loop(_)),
+                "{turn}"
+            );
+            assert!(matches!(read(&p, CloudMode::Box), CloudShape::Box(_)));
+        }
+        // A swipe along a text line becomes a cloud around the line, not a sliver.
+        let swipe = line(&[(20.0, 50.0), (220.0, 52.0)]);
+        let CloudShape::Box(r) = read(&swipe, CloudMode::Auto) else {
+            panic!("expected a box");
+        };
+        assert!(r.h >= 30 && r.w == 200 && r.y < 50 && r.y + r.h > 52);
+    }
+
+    #[test]
+    fn shaky_loop_is_smoothed_without_shrinking() {
+        use crate::model::tidy_loop;
+
+        let radius = |p: &PointF| p.dist(PointF::new(300.0, 200.0));
+        for turn in [1.0, 1.12] {
+            let out = tidy_loop(&circle(120, turn, 5.0), 12.0);
+            let (lo, hi) = out
+                .iter()
+                .map(radius)
+                .fold((f32::MAX, 0f32), |(lo, hi), r| (lo.min(r), hi.max(r)));
+            assert!(lo > 92.0 && hi < 109.0, "{turn}: {lo}..{hi}");
+        }
+    }
+
+    #[test]
+    fn note_arrow_follows_the_cloud_and_goes_with_it() {
+        let mut doc = Document::new(ImageBuf::new_solid(600, 400, Rgba::new(255, 255, 255, 255)));
+        let id = doc.next_cloud_id();
+        doc.push(Annotation::Cloud {
+            id,
+            rect: RectI {
+                x: 40,
+                y: 40,
+                w: 120,
+                h: 80,
+            },
+            color: Rgba::RED,
+            thickness: 3.0,
+            arc_size: CloudArcSize::Medium,
+        });
+        let note = (100.0, 240.0, 160.0, 40.0);
+        let a = doc.leader(id, note).unwrap();
+        assert!(a.end.x > 40.0 && a.end.y > 120.0 && a.end.y < 240.0);
+        doc.annotations[0].translate(100.0, 0.0);
+        let b = doc.leader(id, note).unwrap();
+        assert!(b.end.x > a.end.x + 20.0);
+        // Touching or missing clouds draw nothing, and a free note never gets an arrow.
+        assert!(doc.leader(id, (150.0, 60.0, 80.0, 30.0)).is_none());
+        assert!(doc.leader(0, note).is_none());
+        doc.remove_at(0);
+        assert!(doc.leader(id, note).is_none());
+        assert_eq!(doc.next_cloud_id(), id + 1);
+    }
+
+    #[test]
+    fn marks_get_a_halo_on_paper_and_a_shadow_on_dark_screens() {
+        let paper = Document::new(ImageBuf::new_solid(80, 60, Rgba::new(255, 255, 255, 255)));
+        let dark = Document::new(ImageBuf::new_solid(80, 60, Rgba::new(20, 22, 26, 255)));
+        let area = (10.0, 10.0, 40.0, 30.0);
+        assert_eq!(paper.edge_for(area), Edge::Halo(1.0));
+        assert_eq!(dark.edge_for(area), Edge::Shadow(1.0));
+        assert_eq!(
+            BackdropPreset::Auto.resolve(true),
+            BackdropPreset::ArcticFrost
+        );
     }
 }

@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use shot_core::{
-    ArrowStyle, CloudArcSize, CloudMode, ImageBuf, PointF, Rgba, ShapeStyle, build_cloud_scallops,
-    build_freehand_cloud_scallops, default_arrow_ctrl, elbow_polyline,
+    ArrowStyle, CloudArcSize, CloudMode, Edge, ImageBuf, PointF, Rgba, ShapeStyle,
+    build_cloud_scallops, build_freehand_cloud_scallops, default_arrow_ctrl, elbow_polyline,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
-    ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -155,6 +155,15 @@ pub struct D2dRenderer {
     bg_bmp: Option<ID2D1Bitmap>,
     bmp_size: (u32, u32),
     rt_size: (u32, u32),
+}
+
+/// (vertical offset, extra width, colour) of the layer under a live mark.
+fn underlay_of(edge: Edge) -> Option<(f32, f32, D2dColor)> {
+    match edge {
+        Edge::None => None,
+        Edge::Shadow(k) => Some((2.4 * k, 3.0 * k, D2dColor::rgba(0, 0, 0, 0.35))),
+        Edge::Halo(k) => Some((0.0, 2.5 * k, D2dColor::rgba(255, 255, 255, 0.92))),
+    }
 }
 
 impl D2dRenderer {
@@ -815,6 +824,18 @@ impl D2dRenderer {
         self.stroke_circle(cx, cy, r, D2dColor::rgba(16, 18, 24, 0.92), 1.6 * scale);
     }
 
+    /// Halo or shadow under a live stroke, same idea as the export renderer.
+    fn underlay(&self, geo: &ID2D1PathGeometry, width: f32, style: &ID2D1StrokeStyle, edge: Edge) {
+        if let (Some(rt), Some(b), Some((_, extra, tint))) =
+            (&self.rt, &self.brush, underlay_of(edge))
+        {
+            unsafe {
+                b.SetColor(&tint.raw());
+                rt.DrawGeometry(geo, b, width + extra, Some(style));
+            }
+        }
+    }
+
     /// GPU-accelerated live arrow preview matching all 6 `shot-core` styles (`Sleek`, `Curved`,
     /// `Classic`, `Double`, `Dashed`, `Elbow`) + custom dragged `ctrl`!
     #[allow(clippy::too_many_arguments)]
@@ -826,7 +847,7 @@ impl D2dRenderer {
         col: Rgba,
         thickness: f32,
         style: ArrowStyle,
-        shadow: bool,
+        edge: Edge,
     ) {
         let (Some(rt), Some(b)) = (&self.rt, &self.brush) else {
             return;
@@ -838,7 +859,7 @@ impl D2dRenderer {
             return;
         }
 
-        let draw_filled_head = |tip: PointF, ux: f32, uy: f32, hlen: f32, hw: f32| unsafe {
+        let draw_filled_head = |tip: PointF, ux: f32, uy: f32, hlen: f32, hw: f32, under: bool| unsafe {
             let px = -uy;
             let py = ux;
             if let Ok(geo) = self.factory.CreatePathGeometry()
@@ -862,8 +883,12 @@ impl D2dRenderer {
                 });
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 let _ = sink.Close();
-                b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
-                rt.FillGeometry(&geo, b, None);
+                if under {
+                    self.underlay(&geo, 0.0, &self.round_stroke, edge);
+                } else {
+                    b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+                    rt.FillGeometry(&geo, b, None);
+                }
             }
         };
 
@@ -951,15 +976,13 @@ impl D2dRenderer {
                     });
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
                     let _ = sink.Close();
-                    if shadow {
-                        b.SetColor(&D2dColor::rgba(0, 0, 0, 0.36).raw());
-                        rt.DrawGeometry(&shaft_geo, b, thickness + 3.2, Some(&self.round_stroke));
-                    }
+                    self.underlay(&shaft_geo, thickness, &self.round_stroke, edge);
+                    draw_filled_head(p3, tip_ux, tip_uy, head_len, head_w, true);
                     b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
                     rt.DrawGeometry(&shaft_geo, b, thickness.max(2.4), Some(&self.round_stroke));
                 }
             }
-            draw_filled_head(p3, tip_ux, tip_uy, head_len, head_w);
+            draw_filled_head(p3, tip_ux, tip_uy, head_len, head_w, false);
             return;
         }
 
@@ -986,10 +1009,7 @@ impl D2dRenderer {
                     }
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
                     let _ = sink.Close();
-                    if shadow {
-                        b.SetColor(&D2dColor::rgba(0, 0, 0, 0.36).raw());
-                        rt.DrawGeometry(&geo, b, thickness + 3.0, Some(&self.round_stroke));
-                    }
+                    self.underlay(&geo, thickness, &self.round_stroke, edge);
                     b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
                     rt.DrawGeometry(&geo, b, thickness.max(2.4), Some(&self.round_stroke));
                 }
@@ -1069,16 +1089,17 @@ impl D2dRenderer {
                 let _ = sink.Close();
             }
 
-            if shadow {
-                b.SetColor(&D2dColor::rgba(0, 0, 0, 0.36).raw());
-                rt.DrawGeometry(&shaft_geo, b, thickness + 3.2, Some(stroke_style));
+            self.underlay(&shaft_geo, thickness, stroke_style, edge);
+            draw_filled_head(end, tux, tuy, head_len, head_w, true);
+            if style == ArrowStyle::Double {
+                draw_filled_head(start, sux, suy, head_len, head_w, true);
             }
             b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
             rt.DrawGeometry(&shaft_geo, b, thickness.max(2.4), Some(stroke_style));
 
-            draw_filled_head(end, tux, tuy, head_len, head_w);
+            draw_filled_head(end, tux, tuy, head_len, head_w, false);
             if style == ArrowStyle::Double {
-                draw_filled_head(start, sux, suy, head_len, head_w);
+                draw_filled_head(start, sux, suy, head_len, head_w, false);
             }
         }
     }
@@ -1096,7 +1117,7 @@ impl D2dRenderer {
         col: Rgba,
         thickness: f32,
         style: ShapeStyle,
-        shadow: bool,
+        edge: Edge,
     ) {
         if w <= 1.0 || h <= 1.0 {
             return;
@@ -1121,17 +1142,11 @@ impl D2dRenderer {
                 radiusY: h * 0.5,
             };
             unsafe {
-                if shadow {
-                    let sh_el = D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: x + w * 0.5,
-                            y: y + h * 0.5 + 2.5,
-                        },
-                        radiusX: w * 0.5,
-                        radiusY: h * 0.5,
-                    };
-                    b.SetColor(&D2dColor::rgba(0, 0, 0, 0.35).raw());
-                    rt.DrawEllipse(&sh_el, b, stroke_w + 3.0, Some(&self.round_stroke));
+                if let Some((dy, extra, tint)) = underlay_of(edge) {
+                    let mut under = el;
+                    under.point.y += dy;
+                    b.SetColor(&tint.raw());
+                    rt.DrawEllipse(&under, b, stroke_w + extra, Some(&self.round_stroke));
                 }
                 b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
                 rt.DrawEllipse(&el, b, stroke_w, Some(&self.round_stroke));
@@ -1150,23 +1165,16 @@ impl D2dRenderer {
             radiusY: rad,
         };
         unsafe {
+            if let Some((dy, extra, tint)) = underlay_of(edge) {
+                let mut under = rr;
+                under.rect.top += dy;
+                under.rect.bottom += dy;
+                b.SetColor(&tint.raw());
+                rt.DrawRoundedRectangle(&under, b, stroke_w + extra, Some(stroke_style));
+            }
             if style == ShapeStyle::FilledBox {
                 b.SetColor(&D2dColor::from_shot(col, 0.22).raw());
                 rt.FillRoundedRectangle(&rr, b);
-            }
-            if shadow {
-                let sh_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: x,
-                        top: y + 2.5,
-                        right: x + w,
-                        bottom: y + h + 2.5,
-                    },
-                    radiusX: rad,
-                    radiusY: rad,
-                };
-                b.SetColor(&D2dColor::rgba(0, 0, 0, 0.35).raw());
-                rt.DrawRoundedRectangle(&sh_rr, b, stroke_w + 3.0, Some(stroke_style));
             }
             b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
             rt.DrawRoundedRectangle(&rr, b, stroke_w, Some(stroke_style));
@@ -1253,7 +1261,7 @@ impl D2dRenderer {
         arc_len: f32,
         col: Rgba,
         thickness: f32,
-        shadow: bool,
+        edge: Edge,
     ) {
         let (Some(rt), Some(b)) = (&self.rt, &self.brush) else {
             return;
@@ -1284,10 +1292,7 @@ impl D2dRenderer {
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 let _ = sink.Close();
             }
-            if shadow {
-                b.SetColor(&D2dColor::rgba(0, 0, 0, 0.34).raw());
-                rt.DrawGeometry(&geo, b, thickness + 3.0, Some(&self.round_stroke));
-            }
+            self.underlay(&geo, thickness, &self.round_stroke, edge);
             b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
             rt.DrawGeometry(&geo, b, thickness.max(2.2), Some(&self.round_stroke));
         }
@@ -1301,7 +1306,7 @@ impl D2dRenderer {
         arc_len: f32,
         col: Rgba,
         thickness: f32,
-        shadow: bool,
+        edge: Edge,
         closed: bool,
     ) {
         let (Some(rt), Some(b)) = (&self.rt, &self.brush) else {
@@ -1337,10 +1342,7 @@ impl D2dRenderer {
                 });
                 let _ = sink.Close();
             }
-            if shadow {
-                b.SetColor(&D2dColor::rgba(0, 0, 0, 0.34).raw());
-                rt.DrawGeometry(&geo, b, thickness + 3.0, Some(&self.round_stroke));
-            }
+            self.underlay(&geo, thickness, &self.round_stroke, edge);
             b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
             rt.DrawGeometry(&geo, b, thickness.max(2.2), Some(&self.round_stroke));
         }
@@ -1531,7 +1533,7 @@ impl D2dRenderer {
         let cx = x + w * 0.5;
         let cy = y + h * 0.5;
         match mode {
-            CloudMode::Freehand => {
+            CloudMode::Auto | CloudMode::Freehand => {
                 // Organic curved freehand loop with scallops
                 let rx = w * 0.28;
                 let ry = h * 0.25;
@@ -2130,7 +2132,16 @@ mod tests {
                     D2dColor::rgba(255, 255, 255, 1.0),
                     1.0,
                 );
-                d2d.draw_live_cloud(60.0, 80.0, 180.0, 90.0, 32.0, Rgba::CORAL, 3.5, true);
+                d2d.draw_live_cloud(
+                    60.0,
+                    80.0,
+                    180.0,
+                    90.0,
+                    32.0,
+                    Rgba::CORAL,
+                    3.5,
+                    Edge::Shadow(1.0),
+                );
                 d2d.push_clip(0.0, 0.0, w as f32, h as f32);
                 d2d.draw_live_freehand_cloud(
                     &[
@@ -2142,7 +2153,7 @@ mod tests {
                     30.0,
                     Rgba::LIME,
                     3.2,
-                    true,
+                    Edge::Halo(1.0),
                     true,
                 );
                 d2d.pop_clip();
@@ -2155,7 +2166,7 @@ mod tests {
                         Rgba::LIME,
                         4.0,
                         *style,
-                        true,
+                        Edge::Halo(1.0),
                     );
                     d2d.draw_arrow_style_glyph(
                         *style,
@@ -2169,7 +2180,17 @@ mod tests {
                 }
                 for (i, shape) in ShapeStyle::ALL.iter().enumerate() {
                     let y = 100.0 + i as f32 * 40.0;
-                    d2d.draw_live_shape(300.0, y, 80.0, 30.0, 8.0, Rgba::CORAL, 3.0, *shape, true);
+                    d2d.draw_live_shape(
+                        300.0,
+                        y,
+                        80.0,
+                        30.0,
+                        8.0,
+                        Rgba::CORAL,
+                        3.0,
+                        *shape,
+                        Edge::Halo(1.0),
+                    );
                     d2d.draw_shape_style_glyph(
                         *shape,
                         400.0,

@@ -104,7 +104,13 @@ pub fn create_ui_font(px_height: i32, bold: bool) -> HFONT {
 }
 
 fn create_alpha_font(px_height: i32, bold: bool) -> HFONT {
-    let face = wide("Segoe UI Variable Text");
+    // Notes are larger than UI text: the optical "Text" cut looks loose there and only exists on
+    // Windows 11.
+    let face = wide(if bold {
+        "Segoe UI Semibold"
+    } else {
+        "Segoe UI"
+    });
     unsafe {
         CreateFontW(
             -px_height.max(10),
@@ -126,27 +132,29 @@ fn create_alpha_font(px_height: i32, bold: bool) -> HFONT {
 }
 
 /// Render crisp transparent-background multi-line note text (RGBA8) ready to composite over
-/// real Frosted Glass blur (`Glass`), opaque card (`Solid`), or bare screenshot (`Plain`).
+/// real Frosted Glass blur (`Glass`), opaque card (`Solid`, `Light`), or bare screenshot (`Plain`).
+/// Long lines wrap at about 17 em. `on_light` only matters for `Plain`: white outline on paper,
+/// dark shadow elsewhere.
 pub fn render_text_pill_rgba(
     text: &str,
     accent: Rgba,
     font_px: i32,
     style: TextNoteStyle,
+    on_light: bool,
 ) -> (u32, u32, Vec<u8>) {
-    let lines: Vec<&str> = if text.is_empty() {
-        vec![" "]
-    } else {
-        text.split('\n').collect()
-    };
-
     let (pad_left, pad_right, pad_y) = match style {
         TextNoteStyle::Plain => (
             ((font_px as f32) * 0.25).round().max(6.0) as i32,
             ((font_px as f32) * 0.25).round().max(6.0) as i32,
             ((font_px as f32) * 0.22).round().max(5.0) as i32,
         ),
-        TextNoteStyle::Glass | TextNoteStyle::Solid => {
-            let bar_w = ((font_px as f32) * 0.16).round().clamp(3.0, 6.0) as i32;
+        TextNoteStyle::Light => (
+            ((font_px as f32) * 0.80).round() as i32,
+            ((font_px as f32) * 0.80).round() as i32,
+            ((font_px as f32) * 0.40).round() as i32,
+        ),
+        TextNoteStyle::Auto | TextNoteStyle::Glass | TextNoteStyle::Solid => {
+            let bar_w = ((font_px as f32) * 0.16).round().max(3.0) as i32;
             (
                 bar_w + ((font_px as f32) * 0.68).round().max(12.0) as i32,
                 ((font_px as f32) * 0.62).round().max(12.0) as i32,
@@ -164,11 +172,8 @@ pub fn render_text_pill_rgba(
         let font = create_alpha_font(font_px, true);
         let old_font = SelectObject(dc, font);
 
-        let mut max_line_w = 24i32;
-        let mut line_h = font_px.max(14);
-        for &ln in &lines {
-            let sample = if ln.is_empty() { " " } else { ln };
-            let wt = wide(sample);
+        let measure = |line: &str| -> (i32, i32) {
+            let wt = wide(if line.is_empty() { " " } else { line });
             let mut m = RECT {
                 left: 0,
                 top: 0,
@@ -182,14 +187,21 @@ pub fn render_text_pill_rgba(
                 &mut m,
                 DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
             );
-            max_line_w = max_line_w.max(m.right - m.left);
-            line_h = line_h.max(m.bottom - m.top);
+            (m.right - m.left, m.bottom - m.top)
+        };
+        let lines = wrap_lines(text, font_px * 17, |l| measure(l).0);
+        let mut max_line_w = 24i32;
+        let mut line_h = font_px.max(14);
+        for ln in &lines {
+            let (lw, lh) = measure(ln);
+            max_line_w = max_line_w.max(lw);
+            line_h = line_h.max(lh);
         }
 
         let content_h =
             (lines.len() as i32) * line_h + ((lines.len() as i32 - 1).max(0)) * line_gap;
-        let w = (max_line_w + pad_left + pad_right).clamp(48, 2200);
-        let h = (content_h + pad_y * 2).clamp(26, 1200);
+        let w = (max_line_w + pad_left + pad_right).clamp(48, 6000);
+        let h = (content_h + pad_y * 2).clamp(26, 6000);
 
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -218,7 +230,7 @@ pub fn render_text_pill_rgba(
         // Draw pure white antialiased glyphs on pure black -> channel intensity == exact alpha mask!
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, 0x00FF_FFFF);
-        for (idx, &ln) in lines.iter().enumerate() {
+        for (idx, ln) in lines.iter().enumerate() {
             if ln.is_empty() {
                 continue;
             }
@@ -241,18 +253,30 @@ pub fn render_text_pill_rgba(
 
         let fg = match style {
             TextNoteStyle::Plain => accent,
-            TextNoteStyle::Glass | TextNoteStyle::Solid => Rgba::new(248, 250, 252, 255),
+            TextNoteStyle::Light => Rgba::new(27, 31, 39, 255),
+            TextNoteStyle::Auto | TextNoteStyle::Glass | TextNoteStyle::Solid => {
+                Rgba::new(248, 250, 252, 255)
+            }
         };
 
         let mut out = vec![0u8; px_count * 4];
         let wu = w as usize;
         let hu = h as usize;
 
-        // Soft 2px drop shadow behind glyphs (essential for Plain style, extra crispness on Glass)
-        let sh_alpha_scale: u16 = if style == TextNoteStyle::Plain {
-            225
-        } else {
-            110
+        // Lift the glyphs off what is behind them. Dark text on a white card needs nothing.
+        let r = ((font_px as f32) * 0.07).round().max(1.0) as i32;
+        let (ink, strength, offsets): (u8, u16, Vec<(i32, i32)>) = match style {
+            TextNoteStyle::Light => (0, 0, vec![]),
+            TextNoteStyle::Plain if on_light => {
+                let ring = (-r..=r).flat_map(|y| (-r..=r).map(move |x| (x, y)));
+                (
+                    255,
+                    245,
+                    ring.filter(|(x, y)| x * x + y * y <= r * r + 1).collect(),
+                )
+            }
+            TextNoteStyle::Plain => (0, 225, vec![(0, r), (r / 2, r), (r / 2, r / 2)]),
+            _ => (0, 110, vec![(0, r), (r / 2, r), (r / 2, r / 2)]),
         };
         for y in 0..hu {
             for x in 0..wu {
@@ -260,18 +284,16 @@ pub fn render_text_pill_rgba(
                 if cov == 0 {
                     continue;
                 }
-                for (ox, oy) in [(0usize, 2usize), (1, 2), (1, 1)] {
-                    let sy = y + oy;
-                    let sx = x + ox;
-                    if sy < hu && sx < wu {
-                        let o = (sy * wu + sx) * 4;
-                        let sa = ((cov * sh_alpha_scale) / 255) as u8;
-                        if sa > out[o + 3] {
-                            out[o] = 0;
-                            out[o + 1] = 0;
-                            out[o + 2] = 0;
-                            out[o + 3] = sa;
-                        }
+                let sa = ((cov * strength) / 255) as u8;
+                for &(ox, oy) in &offsets {
+                    let (sx, sy) = (x as i32 + ox, y as i32 + oy);
+                    if sx < 0 || sy < 0 || sx >= w || sy >= h {
+                        continue;
+                    }
+                    let o = (sy as usize * wu + sx as usize) * 4;
+                    if sa > out[o + 3] {
+                        out[o..o + 3].fill(ink);
+                        out[o + 3] = sa;
                     }
                 }
             }
@@ -286,9 +308,13 @@ pub fn render_text_pill_rgba(
             let o = i * 4;
             let dst_a = out[o + 3] as u16;
             let out_a = (cov + (dst_a * (255 - cov)) / 255).clamp(1, 255);
-            out[o] = ((fg.r as u16 * cov) / out_a) as u8;
-            out[o + 1] = ((fg.g as u16 * cov) / out_a) as u8;
-            out[o + 2] = ((fg.b as u16 * cov) / out_a) as u8;
+            // Straight alpha: keep the share of the underlay, or edges turn black.
+            let under = out_a - cov.min(out_a);
+            for (c, v) in [fg.r, fg.g, fg.b].into_iter().enumerate() {
+                out[o + c] = ((v as u32 * cov as u32 + out[o + c] as u32 * under as u32)
+                    / out_a as u32)
+                    .min(255) as u8;
+            }
             out[o + 3] = out_a as u8;
         }
 
@@ -299,5 +325,58 @@ pub fn render_text_pill_rgba(
         DeleteDC(dc);
 
         (w as u32, h as u32, out)
+    }
+}
+
+/// Split on typed line breaks, then break at spaces wherever a line would exceed `max_w`.
+fn wrap_lines(text: &str, max_w: i32, measure: impl Fn(&str) -> i32) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        for word in para.split(' ') {
+            let longer = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if !line.is_empty() && measure(&longer) > max_w {
+                out.push(std::mem::replace(&mut line, word.to_string()));
+            } else {
+                line = longer;
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_wrap_at_spaces_and_keep_typed_breaks() {
+        let len = |s: &str| s.chars().count() as i32;
+        assert_eq!(
+            wrap_lines("doi cua sang trai\n\nxong", 9, len),
+            ["doi cua", "sang trai", "", "xong"]
+        );
+        assert_eq!(
+            wrap_lines("motkhoirattodai a", 5, len),
+            ["motkhoirattodai", "a"]
+        );
+        assert_eq!(wrap_lines("", 5, len), [""]);
+    }
+
+    #[test]
+    fn light_note_has_dark_text_and_no_shadow_pixels() {
+        let (w, h, px) = render_text_pill_rgba("Abc", Rgba::RED, 40, TextNoteStyle::Light, true);
+        assert_eq!(px.len(), (w * h * 4) as usize);
+        assert!(px.chunks(4).any(|p| p[3] == 255));
+        assert!(
+            px.chunks(4)
+                .filter(|p| p[3] > 0)
+                .all(|p| p[2] >= 36 && p[2] <= 40)
+        );
     }
 }

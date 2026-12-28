@@ -111,6 +111,8 @@ enum SettingAction {
     SetShapeStyle(ShapeStyle),
     SetCloudMode(CloudMode),
     SetCloudArc(CloudArcSize),
+    ToggleCloudNote,
+    SetTextScale(u32),
     SetTextStyle(TextNoteStyle),
     SetStrokeSize(StrokeSize),
     SetFrame(Option<BackdropPreset>),
@@ -413,6 +415,7 @@ impl SettingsState {
         let w_seg2 = 164.0 * s;
         let w_seg3 = 234.0 * s;
         let w_seg4 = 284.0 * s;
+        let w_seg5 = 330.0 * s;
 
         match self.tab {
             Tab::General => {
@@ -568,8 +571,13 @@ impl SettingsState {
                     cw_in,
                     tr.row_cloud_mode,
                     "",
-                    w_seg2,
+                    w_seg3,
                     &[
+                        (
+                            tr.opt_auto,
+                            self.settings.cloud_mode == CloudMode::Auto,
+                            SettingAction::SetCloudMode(CloudMode::Auto),
+                        ),
                         (
                             tr.mode_freehand,
                             self.settings.cloud_mode == CloudMode::Freehand,
@@ -607,14 +615,47 @@ impl SettingsState {
                         ),
                     ],
                 );
+                y = self.draw_row_toggle(
+                    rx,
+                    y,
+                    cw_in,
+                    tr.row_cloud_note,
+                    "",
+                    self.settings.cloud_note,
+                    SettingAction::ToggleCloudNote,
+                );
+                let size = |pct: u32, label: &'static str| {
+                    (
+                        label,
+                        self.settings.text_scale.abs_diff(pct) <= 9,
+                        SettingAction::SetTextScale(pct),
+                    )
+                };
+                let sizes = [
+                    size(80, "S"),
+                    size(100, "M"),
+                    size(140, "L"),
+                    size(190, "XL"),
+                ];
+                y = self.draw_row_segmented(rx, y, cw_in, tr.row_text_size, "", w_seg3, &sizes);
                 y = self.draw_row_segmented(
                     rx,
                     y,
                     cw_in,
                     tr.row_note_bg,
                     "",
-                    w_seg3,
+                    w_seg5,
                     &[
+                        (
+                            tr.opt_auto,
+                            self.settings.text_style == TextNoteStyle::Auto,
+                            SettingAction::SetTextStyle(TextNoteStyle::Auto),
+                        ),
+                        (
+                            tr.note_light,
+                            self.settings.text_style == TextNoteStyle::Light,
+                            SettingAction::SetTextStyle(TextNoteStyle::Light),
+                        ),
                         (
                             tr.note_glass,
                             self.settings.text_style == TextNoteStyle::Glass,
@@ -683,12 +724,17 @@ impl SettingsState {
                     cw_in,
                     tr.row_frame,
                     tr.sub_frame,
-                    w_seg4,
+                    w_seg5,
                     &[
                         (
                             tr.frame_raw,
                             cur_frame.is_none(),
                             SettingAction::SetFrame(None),
+                        ),
+                        (
+                            tr.opt_auto,
+                            cur_frame == Some(BackdropPreset::Auto),
+                            SettingAction::SetFrame(Some(BackdropPreset::Auto)),
                         ),
                         (
                             "Graphite",
@@ -873,7 +919,7 @@ impl SettingsState {
     fn measure_tab_height(&self, s: f32) -> f32 {
         match self.tab {
             Tab::General => 26.0 * s + 3.0 * 56.0 * s + 10.0 * s + 26.0 * s + 3.0 * 66.0 * s,
-            Tab::Annotations => 98.0 * s + 10.0 * s + 26.0 * s + 5.0 * 56.0 * s,
+            Tab::Annotations => 98.0 * s + 10.0 * s + 26.0 * s + 7.0 * 56.0 * s,
             Tab::Appearance => {
                 26.0 * s + 56.0 * s + 66.0 * s + 10.0 * s + 26.0 * s + 66.0 * s + 2.0 * 56.0 * s
             }
@@ -1604,6 +1650,15 @@ pub fn is_settings_open() -> bool {
     unsafe { IsWindow(existing) != 0 }
 }
 
+/// Window height in logical pixels; the Annotations tab needs all of it.
+const WIN_H: f32 = 622.0;
+
+/// Display scale, reduced when a short screen (1080p at 175%) could not hold the whole window.
+fn settings_scale(dpi: u32) -> f32 {
+    let room = unsafe { GetSystemMetrics(SM_CYSCREEN) } - 80;
+    (dpi as f32 / 96.0).min(room as f32 / WIN_H).clamp(1.0, 3.0)
+}
+
 pub fn open_settings_window(notify_hwnd: Option<isize>) {
     open_settings_window_topmost(notify_hwnd, false);
 }
@@ -1659,11 +1714,11 @@ fn run_settings_window_thread() {
         };
         RegisterClassW(&wc);
 
-        let sys_scale = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 3.0);
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
+        let sys_scale = settings_scale(GetDpiForSystem());
         let win_w = ((780.0 * sys_scale).round() as i32).min(sw - 60);
-        let win_h = ((524.0 * sys_scale).round() as i32).min(sh - 80);
+        let win_h = ((WIN_H * sys_scale).round() as i32).min(sh - 80);
         let wx = (sw - win_w) / 2;
         let wy = (sh - win_h) / 2;
 
@@ -1699,7 +1754,7 @@ fn run_settings_window_thread() {
         set_window_cloaked(hwnd, true);
         enable_win11_glass_backdrop(hwnd);
         let dpi = GetDpiForWindow(hwnd);
-        state.scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+        state.scale = settings_scale(dpi);
         state.render(hwnd, win_w, win_h);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
@@ -1931,6 +1986,10 @@ unsafe extern "system" fn settings_wndproc(
                         SettingAction::SetStrokeSize(sz) => st.settings.stroke_size = sz,
                         SettingAction::SetCloudMode(m) => st.settings.cloud_mode = m,
                         SettingAction::SetCloudArc(c) => st.settings.cloud_arc = c,
+                        SettingAction::ToggleCloudNote => {
+                            st.settings.cloud_note = !st.settings.cloud_note;
+                        }
+                        SettingAction::SetTextScale(p) => st.settings.text_scale = p,
                         SettingAction::SetCornerRadius(r) => st.settings.corner_radius = r,
                         SettingAction::ToggleShadow => {
                             st.settings.annotation_shadow = !st.settings.annotation_shadow;
@@ -1964,7 +2023,7 @@ unsafe extern "system" fn settings_wndproc(
                 let cw = (rc.right - rc.left).max(1);
                 let ch = (rc.bottom - rc.top).max(1);
                 let dpi = GetDpiForWindow(hwnd);
-                st.scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+                st.scale = settings_scale(dpi);
                 st.render(hwnd, cw, ch);
                 ValidateRect(hwnd, std::ptr::null());
                 0

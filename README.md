@@ -17,6 +17,7 @@ A native Windows screenshot tool in one 1.3 MB file. Everything runs on your PC.
   <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
   <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#auto-redact">Auto-Redact</a> &nbsp;·&nbsp;
+  <a href="#clouds-and-notes">Clouds and notes</a> &nbsp;·&nbsp;
   <a href="#shortcuts">Shortcuts</a>
 </p>
 
@@ -28,13 +29,26 @@ A native Windows screenshot tool in one 1.3 MB file. Everything runs on your PC.
 
 1. **`PrtSc`** to capture a window or drag a region. You edit right where you captured, or in a window if you prefer.
 2. **`Shift+X`** to find and mask secrets.
-3. Mark it up: arrows you can bend, revision clouds, step numbers, notes, highlighter, crop.
+3. Mark it up: [revision clouds with notes](#clouds-and-notes), arrows you can bend, step numbers, highlighter, crop.
 4. **`Enter`** copies and closes. No file is left on your desktop unless you ask for one.
 
 <div align="center">
-  <img src="docs/images/hero-editor.png" alt="Editor with three masked secrets, a revision cloud around an error, a bent arrow and a note" width="94%" />
-  <br/><sub>Real output of v0.8.7: one click on the shield masked the key, the host and the email. All data shown is made up.</sub>
+  <img src="docs/images/hero-editor.png" alt="Editor with three masked secrets, a revision cloud around an error, and a note pointing at it" width="94%" />
+  <br/><sub>Real window of v0.8.8: one click on the shield masked the key, the host and the email. All data shown is made up.</sub>
 </div>
+
+## Clouds and notes
+
+Made for marking up drawings, orders and error logs.
+
+<div align="center">
+  <img src="docs/images/cloud-note.gif" alt="A cloud is drawn around a door on a floor plan, a note is typed straight away, then the note is dragged and its arrow follows" width="88%" />
+</div>
+
+- **Drag across for a box, go round for a loop.** The app tells which one you meant, closes the loop and smooths a shaky hand. Corner handles resize it afterwards.
+- **Type as soon as you let go.** The note looks for a quiet spot nearby and its arrow stays attached when you move either one. `Esc` skips the note.
+- **Readable on any screen.** Text, lines and cloud puffs follow the display scale of the screen you captured. Four text sizes, or use the mouse wheel; the app remembers.
+- **Light on light, dark on dark.** White pages get a white note card and a thin white edge around each line, so marks stand out without a heavy shadow.
 
 ## Auto-Redact
 
@@ -73,7 +87,7 @@ Start-Process "$dir\dahodo-shot.exe"
 - No account, no telemetry. Settings are a text file in `%APPDATA%\DahodoShot\settings.ini`
 - Rust, Direct2D and Win32. No Electron, no .NET
 
-<div align="center"><img src="docs/images/settings.png" alt="Settings window: language, inline or window mode, start with Windows, storage" width="70%" /></div>
+<div align="center"><img src="docs/images/settings.png" alt="Settings window, Annotations page: arrow and shape style, cloud mode, note after cloud, text size, note background, stroke width" width="70%" /></div>
 
 ## How it compares
 
@@ -106,6 +120,9 @@ Checked in December 2026 against the [Snipping Tool](https://support.microsoft.c
 | Right-click a tool or a placed shape | Change its style |
 | Right-click a colour | Pick any colour for that slot |
 | Hold `Shift` while drawing | 45° arrows, squares and circles, smoother pen |
+| Draw a cloud, then just type | Note with an arrow that follows the cloud (`Esc` to skip) |
+| `T` with a cloud selected | Note for that cloud |
+| Mouse wheel on a note | Text size, remembered for next time |
 | `K` | Crop (window mode) |
 | `B`, `F` | Background frame, aspect ratio |
 | `P` | Pin on top (wheel to zoom, `Ctrl`+wheel for opacity) |

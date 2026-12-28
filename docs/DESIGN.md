@@ -14,3 +14,11 @@ A fast, zero-bloat, 100% native Rust screenshot capture, annotation, privacy red
 
 - `crates/shot-core`: Image buffer, pixelate/blur redaction, anti-aliased vector annotations (Arrow, Rect, Step Badge, Highlight), Quiet Graphite studio beautifier (rounded card, soft drop shadow, glass rim, curated backdrops), undo/redo state, and unit tests.
 - `crates/shot-win`: Win32 `BitBlt` full virtual-screen capture, frozen region selection overlay, interactive Quiet Graphite Quick-Editor window, Windows `CF_DIB` clipboard copy, PNG saver, Windows native OCR, and system tray + global hotkey.
+
+## Mark sizes and looks (0.8.8)
+
+- Every size is in logical pixels times `Document::mark_scale`, the scale of the screen the capture came from. Never use raw pixel constants for marks.
+- Notes: long edge x 0.020, 16 to 26 logical px, times `text_scale` (S 80, M 100, L 140, XL 190 percent). The wheel changes and remembers it.
+- Marks on light areas get a white halo, on dark areas a soft shadow (`Document::edge_for`). Notes and frames left on Auto choose light or dark the same way.
+- Clouds: `read_cloud_gesture` decides between a box (drag across), a closed smooth loop (go round) and a band around a thin swipe. `Shift` forces a box.
+- A note belongs to its cloud through `link`; the arrow is computed on every draw, never stored. An offered note that stays empty leaves no trace and does not swallow shortcuts.
