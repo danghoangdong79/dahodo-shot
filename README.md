@@ -29,7 +29,7 @@ A native Windows screenshot tool in one small file, under 2 MB. Everything runs 
 ## What it does
 
 1. **`PrtSc`** to capture a window or drag a region. You edit right where you captured, or in a window if you prefer.
-2. **`Shift+X`** to find and mask secrets. For [prices](#hide-prices), press `X` and click one.
+2. **`Shift+X`** to find and mask phone numbers, emails and keys. For [prices](#hide-prices), press `X` and click one.
 3. Mark it up: [revision clouds with notes](#clouds-and-notes), arrows you can bend, step numbers, highlighter, crop.
 4. **`Enter`** copies and closes. No file is left on your desktop unless you ask for one.
 
@@ -63,7 +63,7 @@ Send a quotation or a contract page without the numbers. Press `X`, then click a
 - **In a table, the whole column goes**, totals included. Quantities and names stay. Clicking the column heading works too.
 - **In a sentence, only that amount goes**, together with the amount written out in words next to it (English and Vietnamese).
 - **All masks in a column are equally wide**, so the number of digits does not show.
-- **Not automatic.** `Shift+X` leaves prices alone, and an amount repeated elsewhere on the page needs its own click. `Ctrl+Z` takes back one click.
+- **Not automatic.** `Shift+X` leaves prices alone. If it notices some, it says so and switches to the mask tool, so your next click on a price hides it. An amount repeated elsewhere on the page needs its own click. `Ctrl+Z` takes back one click.
 
 On made-up samples, 156 clicks in tables hid all 1,092 figures, and 144 clicks on contract pages, half of them blurred and tilted like a scan, hid every amount. Masks sometimes cover the word next to the amount, as they do with "is" in the picture. The tests are [`column_bench.py`](tests/column_bench.py) and [`contract_bench.py`](tests/contract_bench.py).
 

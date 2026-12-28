@@ -69,6 +69,8 @@ struct RedactDone {
     /// Set when one column was asked for, at this point.
     column: Option<(i32, i32)>,
     res: Result<Vec<(SensitiveKind, RectI)>, String>,
+    /// Prices are still readable: a full scan does not touch them.
+    prices: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3786,11 +3788,30 @@ impl EditorState {
         // Only export when something was masked; otherwise let the user look first.
         let export = self.pending_export.take();
         let tr = self.settings.language.strings();
+        // Hand over the mask tool, so that the next click hides a price. Never in the middle of
+        // something else, nor when the picture is about to leave.
+        let leaving = export.is_some() && done.res.as_ref().is_ok_and(|h| !h.is_empty());
+        let prices = done.prices
+            && done.res.is_ok()
+            && !leaving
+            && !(self.drawing || self.crop_mode || self.typing.is_some());
+        if prices {
+            self.tool = ToolKind::Blur;
+            self.popup = None;
+            self.selected_idx = None;
+        }
         match done.res {
             Ok(hits) if hits.is_empty() && done.column.is_some() => {
                 self.set_status(hwnd, tr.status_column_none)
             }
-            Ok(hits) if hits.is_empty() => self.set_status(hwnd, tr.status_redact_none),
+            Ok(hits) if hits.is_empty() => {
+                let msg = if prices {
+                    tr.status_redact_none_price
+                } else {
+                    tr.status_redact_none
+                };
+                self.set_status(hwnd, msg)
+            }
             Ok(hits) => {
                 let n = hits.len();
                 let masks = hits.into_iter().map(|(_, rect)| Annotation::Blur {
@@ -3800,10 +3821,11 @@ impl EditorState {
                 self.doc.push_batch(masks.collect());
                 self.invalidate_doc();
                 let msg = match done.column {
-                    Some(_) => tr.status_column_done.replace("{n}", &n.to_string()),
-                    None => format!("Mosaic: {n}"),
+                    Some(_) => tr.status_column_done,
+                    None if prices => tr.status_redact_done_price,
+                    None => tr.status_redact_done,
                 };
-                self.set_status(hwnd, msg);
+                self.set_status(hwnd, msg.replace("{n}", &n.to_string()));
                 if let Some(kind) = export {
                     self.run_export(hwnd, kind);
                 }
@@ -3833,14 +3855,19 @@ impl EditorState {
         let img = self.doc.source.clone();
         let hwnd_raw = hwnd as isize;
         std::thread::spawn(move || {
-            let res = match column {
-                Some(at) => scan_column(&img, at),
+            let found = match column {
+                Some(at) => scan_column(&img, at).map(|h| (h, false)),
                 None => scan_sensitive(&img),
+            };
+            let (res, prices) = match found {
+                Ok((hits, prices)) => (Ok(hits), prices),
+                Err(e) => (Err(e), false),
             };
             let done = RedactDone {
                 scanned: img,
                 column,
                 res,
+                prices,
             };
             let boxed = Box::into_raw(Box::new(done));
             let ok =
@@ -5125,6 +5152,7 @@ mod tests {
             scanned: img.clone(),
             column: None,
             res: Ok(vec![]),
+            prices: false,
         };
         st.finish_auto_redact(none, done);
         assert_eq!((st.pending_export, st.redact_running), (None, false));
@@ -5141,11 +5169,36 @@ mod tests {
             scanned,
             column: None,
             res: Ok(vec![(SensitiveKind::Email, rect)]),
+            prices: false,
         };
         st.finish_auto_redact(none, done(old));
         assert!(st.doc.annotations.is_empty() && st.redact_running);
         st.finish_auto_redact(none, done(img));
         assert_eq!(st.doc.annotations.len(), 1);
+    }
+
+    #[test]
+    fn auto_redact_hands_over_the_mask_tool_when_prices_are_left() {
+        let none = std::ptr::null_mut();
+        let img = ImageBuf::new_solid(400, 300, Rgba::new(20, 20, 20, 255));
+        let mut st = EditorState::new(img.clone()).unwrap();
+        let done = |prices| RedactDone {
+            scanned: img.clone(),
+            column: None,
+            res: Ok(vec![]),
+            prices,
+        };
+        st.tool = ToolKind::Arrow;
+        st.finish_auto_redact(none, done(false));
+        assert_eq!(st.tool, ToolKind::Arrow);
+        st.drawing = true;
+        st.finish_auto_redact(none, done(true));
+        assert_eq!(st.tool, ToolKind::Arrow);
+        st.drawing = false;
+        st.finish_auto_redact(none, done(true));
+        assert_eq!(st.tool, ToolKind::Blur);
+        let tr = st.settings.language.strings();
+        assert_eq!(st.status_msg.as_deref(), Some(tr.status_redact_none_price));
     }
 
     #[test]

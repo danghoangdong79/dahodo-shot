@@ -330,6 +330,114 @@ impl<F: FnMut(RectI, i32) -> String> Scan<F> {
     }
 }
 
+/// `185.000` or `1,250,000.00`: the number of thousand groups, 0 when it is not written that way.
+fn thousands(num: &str) -> usize {
+    ['.', ',']
+        .into_iter()
+        .map(|sep| {
+            let other = if sep == '.' { ',' } else { '.' };
+            let whole = match num.rsplit_once(other) {
+                Some((w, cents)) if (1..=2).contains(&cents.len()) => w,
+                _ => num,
+            };
+            let parts: Vec<&str> = whole.split(sep).collect();
+            let digits = |p: &str| p.chars().all(|c| c.is_ascii_digit());
+            let ok = (1..=3).contains(&parts[0].len())
+                && parts.iter().all(|p| digits(p))
+                && parts[1..].iter().all(|p| p.len() == 3);
+            if ok { parts.len() - 1 } else { 0 }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// A figure as OCR returns it, slashed zeros (`eee`) and all; anything else is left alone.
+fn figure_text(text: &str) -> String {
+    let t: String = as_digits(text).replace('e', "0").replace(['g', 'q'], "9");
+    if t.chars().all(|c| c.is_ascii_digit() || ".,".contains(c)) {
+        t
+    } else {
+        text.to_string()
+    }
+}
+
+/// True when the picture seems to hold prices, which Auto-Redact leaves alone. A few lone `3.700`
+/// are not enough: drawings have those too.
+pub fn has_prices(words: &[(String, RectI)], masked: &[RectI]) -> bool {
+    let left: Vec<&(String, RectI)> = words
+        .iter()
+        .filter(|(_, r)| !masked.iter().any(|m| center_in(r, m)))
+        .collect();
+    let folded: Vec<String> = left.iter().map(|(t, _)| fold(t)).collect();
+    // `Đơn giá` also comes back as `Don gla`.
+    let pair = |a: &str, b: &[&str]| {
+        (1..folded.len()).any(|i| {
+            folded[i - 1] == a
+                && b.contains(&folded[i].as_str())
+                && next_word(&left[i - 1].1, &left[i].1)
+        })
+    };
+    let heading = pair("don", &["gia", "gla"])
+        || pair("thanh", &["tien", "tlen"])
+        || pair("tong", &["cong", "tien"])
+        || pair("unit", &["price"]);
+    let hint = heading
+        || folded
+            .iter()
+            .any(|f| matches!(f.as_str(), "price" | "amount" | "subtotal"));
+    let (mut grouped, mut cents, mut long) = (0, 0, 0);
+    let mut i = 0;
+    while i < left.len() {
+        let (text, mut rect) = left[i].clone();
+        i += 1;
+        let bare = text.trim_matches(|c: char| !c.is_alphanumeric() && c != '₫');
+        if matches!(bare, "VND" | "VNĐ" | "USD" | "EUR" | "₫") {
+            return true;
+        }
+        let mut num = figure_text(&text);
+        // `185.` and `000` can come back as two words.
+        while let Some((t, r)) = left.get(i) {
+            let more = figure_text(t);
+            let joins = num.ends_with(['.', ',']) || more.starts_with(['.', ',']);
+            let part = |s: &str| s.chars().all(|c| c.is_ascii_digit() || ".,".contains(c));
+            if !(joins && next_word(&rect, r) && part(&num) && part(&more)) {
+                break;
+            }
+            num.push_str(&more);
+            rect = union_rect(rect, *r);
+            i += 1;
+        }
+        // OCR reads `$4.50` as `S4.50`.
+        let sign = text.starts_with(['$', '£', '¥', '₫', 'S']) || text.ends_with(['đ', '₫']);
+        // `+3.700` is a level on a drawing.
+        if text.starts_with(['+', '-', '±']) {
+            continue;
+        }
+        let num = num.trim_matches(|c: char| !c.is_ascii_digit());
+        if !text.chars().any(|c| c.is_ascii_digit())
+            || !num.chars().all(|c| c.is_ascii_digit() || ".,".contains(c))
+        {
+            continue;
+        }
+        let groups = thousands(num);
+        let two = num.rsplit_once(['.', ',']).is_some_and(|(w, c)| {
+            c.len() == 2 && !w.is_empty() && w.chars().all(|c| c.is_ascii_digit())
+        });
+        let dong = left.get(i).is_some_and(|(t, r)| {
+            matches!(t.as_str(), "đ" | "d")
+                && same_line(&rect, r)
+                && (0..=rect.h * 5 / 4).contains(&-overlap(&rect, r))
+        });
+        if groups >= 2 || groups == 1 && (sign || dong) || two && sign {
+            return true;
+        }
+        grouped += groups;
+        cents += usize::from(two);
+        long += usize::from(num.len() >= 3);
+    }
+    heading && long > 0 || hint && (grouped >= 2 || cents >= 2)
+}
+
 /// Masks for every figure in the column at `at`, or for the one amount there when it is part of a
 /// sentence. Empty when there is no figure.
 pub fn find_column(
@@ -466,6 +574,56 @@ mod tests {
 
     fn r(x: i32, y: i32, w: i32) -> RectI {
         RectI { x, y, w, h: 14 }
+    }
+
+    #[test]
+    fn prices_are_noticed_but_not_dimensions_logs_or_addresses() {
+        let has = |text: &str| {
+            let mut x = 0;
+            let words: Vec<(String, RectI)> = text
+                .split(' ')
+                .map(|t| {
+                    let w = t.chars().count() as i32 * 8;
+                    x += w + 6;
+                    (t.to_string(), r(x - w - 6, 0, w))
+                })
+                .collect();
+            has_prices(&words, &[])
+        };
+        for yes in [
+            "Đơn giá 185.000 420.000",
+            "Tổng cộng 15.240.000",
+            "Unit price 7.50 17.00",
+            "phí 500.000 đ mỗi lần",
+            "fee $150.00",
+            "USD 2,614.00",
+            "Amount 1,130.00 2,260.00",
+            // As OCR returned them.
+            "Don gla 185. eee 420. eee",
+            "Thänh tién 3. lee .eee",
+            "Coffee S4.50 Total S12.75",
+            "Phi 500.000 d möi chuyén",
+            "Unit price 7.50 95. ee",
+            "tri Hop döng: VND",
+        ] {
+            assert!(has(yes), "{yes}");
+        }
+        for no in [
+            "3.700 2.700 D1 900x2200",
+            "3700 2700 PHÒNG NGỦ",
+            "10.0.0.1 port 8080",
+            "2026-12-28 13:27:49 build 1.2.3 in 18.42s",
+            "total 214 files 18.4 MB",
+            "ratio 1.08 + 0.25 total: 214",
+            "Tiến độ 75% Họp 09.30 - 11.00 phòng 1204",
+            "+3.700 +7.400 +11.100 +14.500",
+            "0900 000 000",
+            "Recessed light 9W 20",
+        ] {
+            assert!(!has(no), "{no}");
+        }
+        let masked = [r(0, 0, 200)];
+        assert!(!has_prices(&[("1.250.000".into(), r(10, 0, 80))], &masked));
     }
 
     /// Amounts right-aligned at x = 500, quantities at x = 300, names from x = 20.

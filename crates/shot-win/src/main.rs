@@ -117,10 +117,10 @@ fn main() {
             // With `x y`, mask the column of figures at that point instead.
             let at = |i: usize| args.get(i).and_then(|v| v.parse::<i32>().ok());
             let found = match (at(3), at(4)) {
-                (Some(x), Some(y)) => ocr::scan_column(&img, (x, y)),
+                (Some(x), Some(y)) => ocr::scan_column(&img, (x, y)).map(|h| (h, false)),
                 _ => ocr::scan_sensitive(&img),
             };
-            let hits = match found {
+            let (hits, prices) = match found {
                 Ok(h) => h,
                 Err(e) => {
                     eprintln!("OCR error: {e}");
@@ -147,6 +147,9 @@ fn main() {
                 hits.len(),
                 out.display()
             );
+            if prices {
+                println!("Prices left: click one to mask it");
+            }
         }
         Some("--open") => {
             let Some(inp) = args.get(1).map(PathBuf::from) else {

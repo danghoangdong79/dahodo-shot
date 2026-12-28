@@ -2,7 +2,8 @@
 //! Called in-process: no helper process and no temporary image on disk.
 
 use shot_core::{
-    ImageBuf, RectI, SensitiveKind, find_column, find_sensitive, normalized_crop, segment_text,
+    ImageBuf, RectI, SensitiveKind, find_column, find_sensitive, has_prices, normalized_crop,
+    segment_text,
 };
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::{OcrEngine, OcrResult};
@@ -138,24 +139,21 @@ pub fn extract_text_native(img: &ImageBuf) -> Result<String, String> {
     Ok(lines.join("\n").trim().to_string())
 }
 
-/// Every sensitive item in the image, as rectangles ready to be masked.
-pub fn scan_sensitive(img: &ImageBuf) -> Result<Vec<(SensitiveKind, RectI)>, String> {
+/// Every sensitive item in the image, as rectangles ready to be masked, and whether prices are left.
+pub fn scan_sensitive(img: &ImageBuf) -> Result<(Vec<(SensitiveKind, RectI)>, bool), String> {
     let reader = Reader::new()?;
     let words = reader.words(img)?;
     let runs = segment_text(img);
-    Ok(find_sensitive(
-        &words,
-        &runs,
-        img.width,
-        img.height,
-        |rect, text_h| {
-            reader
-                .read(&normalized_crop(img, rect, text_h))
-                .and_then(|r| r.Text())
-                .map(|t| t.to_string().split_whitespace().collect())
-                .unwrap_or_default()
-        },
-    ))
+    let hits = find_sensitive(&words, &runs, img.width, img.height, |rect, text_h| {
+        reader
+            .read(&normalized_crop(img, rect, text_h))
+            .and_then(|r| r.Text())
+            .map(|t| t.to_string().split_whitespace().collect())
+            .unwrap_or_default()
+    });
+    let masked: Vec<RectI> = hits.iter().map(|(_, r)| *r).collect();
+    let prices = has_prices(&words, &masked);
+    Ok((hits, prices))
 }
 
 /// Every figure in the column at `at`, as equally wide rectangles.
