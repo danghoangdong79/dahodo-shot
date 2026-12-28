@@ -132,7 +132,7 @@ fn is_secret_token(s: &str) -> bool {
     {
         let digits = s.chars().filter(|c| c.is_ascii_digit()).count();
         let letters = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
-        if digits >= 5 && letters >= 5 {
+        if digits >= 5 && letters >= 5 && !is_size(s) {
             return true;
         }
     }
@@ -390,6 +390,72 @@ fn looks_random(s: &str) -> bool {
     digits >= 4 && kinds.len() - digits >= 4 && flips >= 6
 }
 
+/// `L3100*W600*H850mm`, `30x60x1.4`: a size, however much it looks like a key. Kept narrow, because
+/// a key taken for a size would stay readable.
+fn is_size(s: &str) -> bool {
+    // Small print turns `mm` into `rnrn`.
+    let s = s.replace("rn", "m");
+    let end = s.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let ends_in_mm = end
+        .strip_suffix("mm")
+        .is_some_and(|n| n.ends_with(|c: char| c.is_ascii_digit()));
+    ends_in_mm || size_chain(&s) || {
+        let t = as_digits(&s);
+        let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
+        digits * 100 >= t.chars().count() * 55 && size_chain(&t)
+    }
+}
+
+/// Numbers joined by `x` or `*`, with at most one letter in front (`xW600`, `*(H)850`): three in a
+/// row, or two pairs apart.
+fn size_chain(s: &str) -> bool {
+    let c: Vec<char> = s.chars().collect();
+    // Digits from `i` on, a decimal point included: how many, and where they stop.
+    let number = |mut i: usize| {
+        let mut n = 0;
+        while let Some(d) = c.get(i) {
+            let point = matches!(d, '.' | ',') && n > 0;
+            if !d.is_ascii_digit() && !(point && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+                break;
+            }
+            n += usize::from(d.is_ascii_digit());
+            i += 1;
+        }
+        (n, i)
+    };
+    // The number after the joint at `i`, if there is one.
+    let after = |mut i: usize| {
+        if !c.get(i).is_some_and(|x| matches!(x, 'x' | 'X' | '*' | '×')) {
+            return None;
+        }
+        i += 1;
+        i += usize::from(c.get(i) == Some(&'('));
+        i += usize::from(c.get(i).is_some_and(|l| l.is_alphabetic()));
+        i += usize::from(c.get(i) == Some(&')'));
+        Some(number(i)).filter(|(n, _)| *n > 0)
+    };
+    let (mut pairs, mut i) = (0, 0);
+    while i < c.len() {
+        let (a, end) = number(i);
+        if a == 0 {
+            i += 1;
+            continue;
+        }
+        i = end;
+        if a >= 2
+            && let Some((b, next)) = after(end)
+            && b >= 2
+        {
+            if after(next).is_some_and(|(d, _)| a + b + d >= 6) {
+                return true;
+            }
+            pairs += 1;
+            i = next;
+        }
+    }
+    pairs >= 2
+}
+
 /// In a real key almost every short piece mixes letters and digits; `x86_64-pc-windows` does not.
 fn mixed_throughout(pieces: &[String]) -> bool {
     let mixed = |p: &&String| {
@@ -585,9 +651,11 @@ pub fn find_sensitive(
         let number = number.trim_matches(|c: char| !c.is_ascii_digit());
         let harmless = (is_dotted_amount(number) || number.contains('.') && is_date(number))
             && rhs.chars().count() + from >= run.glyphs.len();
+        let rhs_size = is_size(rhs);
         let judge = |pieces: &[String]| {
             let text = merge_pieces(pieces);
             let text = text.as_str();
+            let size = rhs_size || is_size(text);
             let has_digit = text.chars().any(|c| c.is_ascii_digit());
             // `KEY=process.env.API_KEY`, `KEY=getKey()` are code, not secrets.
             let code =
@@ -600,8 +668,8 @@ pub fn find_sensitive(
             } else if contains_email(text) || contains_email(rhs) {
                 Some(SensitiveKind::Email)
             } else if value_chars >= 12 && (has_key_prefix(text) || has_key_prefix(rhs))
-                || value_chars >= 18 && looks_random(text) && mixed_throughout(pieces)
-                || value_chars >= 32 && !readable && looks_base64(text, 9)
+                || value_chars >= 18 && !size && looks_random(text) && mixed_throughout(pieces)
+                || value_chars >= 32 && !size && !readable && looks_base64(text, 9)
                 || value_chars >= 28 && (from > 0 || names_a_secret(text)) && looks_base64(text, 6)
                 || labelled && !code && (value_chars >= 16 || value_chars >= 6 && has_digit)
             {
@@ -775,6 +843,48 @@ fn snap_to_ink(rect: RectI, chars: usize, runs: &[TextRun]) -> RectI {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_are_not_keys_and_keys_are_not_sizes() {
+        for size in [
+            "L3100*W600*H850mm",
+            "L2950xW150xH2700",
+            "D31OOxR450xC2650",
+            "KT:2x(L1450xW450xH2100)mm",
+            "(L)3100x(W)600x(H)850",
+            "3.100x450x2.650",
+            "Khungthephop30x60x1.4",
+            "Ø600xH750mm,chaninoxØ50x1.2",
+            "MFC-AC-4041-ST9-18rnrn",
+        ] {
+            assert!(is_size(size), "{size}");
+        }
+        for other in [
+            "sk-proj-9a8b7c6d5e4f3a2b1c0d9e8f",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "x86_64-pc-windows",
+            "0x4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c",
+        ] {
+            assert!(!is_size(other), "{other}");
+        }
+        // Random keys, always the same ones: next to none may pass for a size.
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut wrong = 0;
+        for n in 0..200_000usize {
+            let key: String = (0..20 + n % 45)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    ABC[(seed >> 33) as usize % ABC.len()] as char
+                })
+                .collect();
+            wrong += usize::from(is_size(&key));
+        }
+        assert!(wrong <= 40, "{wrong} of 200000");
+    }
 
     #[test]
     fn detects_real_secrets_and_pii() {
