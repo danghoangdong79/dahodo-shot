@@ -70,15 +70,19 @@ GPU Direct2D · Live Acrylic · CAD Revision Clouds · 1-Click Offline Auto-Reda
 <br/>
 
 <div align="center">
+  <img src="docs/images/hero-inline.png" alt="Dahodo Shot v0.8.6 — Instant In-Place Overlay Annotation with 8 Live Resize Handles & Floating Glass Dock" width="94%" />
+  <br/>
+  <sub><strong>Instant In-Place Overlay Annotation (Zero Window Jump)</strong> · 8 live resize handles, CAD revision clouds, 1-click Auto-Redact &amp; floating Smoked-Glass dock</sub>
+  <br/><br/>
   <table>
     <tr>
-      <td align="center" width="54%">
-        <img src="docs/images/hero-editor.png" alt="Dahodo Shot Editor — Direct2D + Live Acrylic" />
-        <sub><strong>Frameless Live Acrylic Editor</strong> · Direct-drag handles, CAD clouds, Mosaic &amp; frosted glass notes</sub>
+      <td align="center" width="50%">
+        <img src="docs/images/settings.png" alt="Dahodo Shot v0.8.6 General Settings — Inline or Window Mode, 4 Languages, Start with Windows" />
+        <sub><strong>General Settings (Live Acrylic)</strong> · Inline or Window mode, 4 languages, autostart &amp; Copy &amp; Discard</sub>
       </td>
-      <td align="center" width="46%">
-        <img src="docs/images/settings.png" alt="Dahodo Shot 2-Column Acrylic Settings" />
-        <sub><strong>2-Column Acrylic Settings</strong> · 6 arrows, 4 shapes, 7 custom colors, live hotkey recorder &amp; autostart</sub>
+      <td align="center" width="50%">
+        <img src="docs/images/settings-annotations.png" alt="Dahodo Shot v0.8.6 Annotations Settings — 6 Arrows, 4 Shapes, CAD Cloud & Frosted Glass Notes" />
+        <sub><strong>Annotations Settings</strong> · 6 bendable arrows, 4 shapes, CAD cloud modes &amp; frosted glass notes</sub>
       </td>
     </tr>
   </table>
