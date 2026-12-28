@@ -29,6 +29,7 @@ pub struct AppSettings {
     pub corner_radius: f32,
     pub annotation_shadow: bool,
     pub use_prtsc: bool,
+    pub inline_overlay: bool,
     pub hotkey_mods: u32,
     pub hotkey_vk: u32,
     pub auto_save_on_copy: bool,
@@ -53,6 +54,7 @@ impl Default for AppSettings {
             corner_radius: 16.0,
             annotation_shadow: true,
             use_prtsc: true,
+            inline_overlay: true,
             hotkey_mods: DEFAULT_HOTKEY_MODS,
             hotkey_vk: DEFAULT_HOTKEY_VK,
             auto_save_on_copy: false,
@@ -229,6 +231,7 @@ impl AppSettings {
                 }
                 "annotation_shadow" => s.annotation_shadow = val != "false" && val != "0",
                 "use_prtsc" => s.use_prtsc = val != "false" && val != "0",
+                "inline_overlay" => s.inline_overlay = val != "false" && val != "0",
                 "hotkey_mods" => {
                     if let Ok(m) = val.parse::<u32>() {
                         s.hotkey_mods = m & 0x000F;
@@ -305,13 +308,14 @@ impl AppSettings {
             .collect::<Vec<_>>()
             .join(",");
         let body = format!(
-            "language={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\nhotkey_mods={}\nhotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
+            "language={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\ninline_overlay={}\nhotkey_mods={}\nhotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
             self.language.code(),
             self.accent.code(),
             self.frame_enabled,
             self.corner_radius as u32,
             self.annotation_shadow,
             self.use_prtsc,
+            self.inline_overlay,
             self.hotkey_mods,
             self.hotkey_vk,
             self.auto_save_on_copy,
@@ -347,6 +351,7 @@ mod tests {
             corner_radius: 24.0,
             annotation_shadow: false,
             use_prtsc: false,
+            inline_overlay: false,
             hotkey_mods: 0x0002 | 0x0004,
             hotkey_vk: 0x41,
             auto_save_on_copy: true,

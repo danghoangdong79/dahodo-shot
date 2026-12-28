@@ -152,6 +152,7 @@ pub struct D2dRenderer {
     dashed_stroke: ID2D1StrokeStyle,
     formats: HashMap<(u32, u16, TextAlign, bool), IDWriteTextFormat>,
     canvas_bmp: Option<ID2D1Bitmap>,
+    bg_bmp: Option<ID2D1Bitmap>,
     bmp_size: (u32, u32),
     rt_size: (u32, u32),
 }
@@ -195,6 +196,7 @@ impl D2dRenderer {
                 dashed_stroke,
                 formats: HashMap::new(),
                 canvas_bmp: None,
+                bg_bmp: None,
                 bmp_size: (0, 0),
                 rt_size: (0, 0),
             })
@@ -248,8 +250,84 @@ impl D2dRenderer {
             self.brush = Some(brush);
             self.rt_size = (w, h);
             self.canvas_bmp = None;
+            self.bg_bmp = None;
         }
         Ok(())
+    }
+
+    pub fn upload_backdrop(&mut self, img: &ImageBuf) {
+        let Some(ref rt) = self.rt else {
+            return;
+        };
+        let mut bgra = vec![0u8; img.data.len()];
+        for (s, d) in img
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+        {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let pitch = img.width * 4;
+        unsafe {
+            if let Ok(bmp) = rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: img.width,
+                    height: img.height,
+                },
+                Some(bgra.as_ptr() as *const c_void),
+                pitch,
+                &props,
+            ) {
+                self.bg_bmp = Some(bmp);
+            }
+        }
+    }
+
+    pub fn draw_backdrop_bitmap(&self, x: f32, y: f32, w: f32, h: f32) {
+        let (Some(rt), Some(bmp)) = (&self.rt, &self.bg_bmp) else {
+            return;
+        };
+        let dst = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        unsafe {
+            rt.DrawBitmap(
+                bmp,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+
+    pub fn has_backdrop(&self) -> bool {
+        self.bg_bmp.is_some()
+    }
+
+    pub fn begin_frame_raw(&mut self) {
+        if let Some(ref rt) = self.rt {
+            unsafe {
+                rt.BeginDraw();
+                rt.Clear(Some(&D2dColor::rgba(0, 0, 0, 1.0).raw()));
+            }
+        }
     }
 
     pub fn upload_canvas(&mut self, img: &ImageBuf) {
@@ -367,6 +445,7 @@ impl D2dRenderer {
             self.rt = None;
             self.brush = None;
             self.canvas_bmp = None;
+            self.bg_bmp = None;
         }
     }
 

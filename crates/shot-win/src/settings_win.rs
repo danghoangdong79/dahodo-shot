@@ -7,7 +7,7 @@
 //! - Live 6-color Accent picker (`Mint`, `Lime`, `Sky`, `Amber`, `Coral`, `Ivory`) & 4 languages (`EN/VI/ZH/JA`).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use shot_core::{
     AccentColor, AppSettings, ArrowStyle, BackdropPreset, CloudArcSize, CloudMode,
@@ -28,12 +28,13 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, HICON, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
-    IsWindow, LoadCursorW, MSG, PostMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
-    SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, WM_APP, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
-    WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_POPUP,
+    GetWindowLongPtrW, HICON, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW, MSG, PostMessageW, RegisterClassW,
+    SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE,
+    WM_SYSKEYDOWN, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::d2d::{
@@ -50,6 +51,7 @@ pub const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 12;
 
 static ACTIVE_SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_EDITOR_HWND: AtomicIsize = AtomicIsize::new(0);
+static SETTINGS_TOPMOST: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
@@ -96,6 +98,7 @@ enum SettingAction {
     Close,
     SelectTab(Tab),
     SetLanguage(Language),
+    SetInlineOverlay(bool),
     ToggleAutostart,
     SetAccent(AccentColor),
     PickPaletteColor(usize),
@@ -441,6 +444,26 @@ impl SettingsState {
                             Language::Ja.native_label(),
                             self.settings.language == Language::Ja,
                             SettingAction::SetLanguage(Language::Ja),
+                        ),
+                    ],
+                );
+                y = self.draw_row_segmented(
+                    rx,
+                    y,
+                    cw_in,
+                    tr.row_capture_mode,
+                    "",
+                    w_seg2,
+                    &[
+                        (
+                            tr.mode_inline,
+                            self.settings.inline_overlay,
+                            SettingAction::SetInlineOverlay(true),
+                        ),
+                        (
+                            tr.mode_window,
+                            !self.settings.inline_overlay,
+                            SettingAction::SetInlineOverlay(false),
                         ),
                     ],
                 );
@@ -849,7 +872,7 @@ impl SettingsState {
 
     fn measure_tab_height(&self, s: f32) -> f32 {
         match self.tab {
-            Tab::General => 26.0 * s + 2.0 * 56.0 * s + 10.0 * s + 26.0 * s + 3.0 * 66.0 * s,
+            Tab::General => 26.0 * s + 3.0 * 56.0 * s + 10.0 * s + 26.0 * s + 3.0 * 66.0 * s,
             Tab::Annotations => 98.0 * s + 10.0 * s + 26.0 * s + 5.0 * 56.0 * s,
             Tab::Appearance => {
                 26.0 * s + 56.0 * s + 66.0 * s + 10.0 * s + 26.0 * s + 66.0 * s + 2.0 * 56.0 * s
@@ -1582,12 +1605,23 @@ pub fn is_settings_open() -> bool {
 }
 
 pub fn open_settings_window(notify_hwnd: Option<isize>) {
+    open_settings_window_topmost(notify_hwnd, false);
+}
+
+pub fn open_settings_window_topmost(notify_hwnd: Option<isize>, topmost: bool) {
     NOTIFY_EDITOR_HWND.store(notify_hwnd.unwrap_or(0), Ordering::SeqCst);
+    SETTINGS_TOPMOST.store(topmost, Ordering::SeqCst);
 
     let existing = ACTIVE_SETTINGS_HWND.load(Ordering::SeqCst) as HWND;
     if !existing.is_null() {
         unsafe {
             if IsWindow(existing) != 0 {
+                let z = if topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                SetWindowPos(existing, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 ShowWindow(existing, SW_RESTORE);
                 SetForegroundWindow(existing);
                 return;
@@ -1633,9 +1667,14 @@ fn run_settings_window_thread() {
         let wx = (sw - win_w) / 2;
         let wy = (sh - win_h) / 2;
 
+        let ex_style = if SETTINGS_TOPMOST.load(Ordering::SeqCst) {
+            WS_EX_TOPMOST
+        } else {
+            0
+        };
         let ptr = &mut *state as *mut SettingsState;
         let hwnd = CreateWindowExW(
-            0,
+            ex_style,
             cls.as_ptr(),
             wide("Dahodo Shot — Settings").as_ptr(),
             WS_POPUP,
@@ -1848,6 +1887,7 @@ unsafe extern "system" fn settings_wndproc(
                             st.settings.hotkey_vk = DEFAULT_HOTKEY_VK;
                         }
                         SettingAction::SetLanguage(l) => st.settings.language = l,
+                        SettingAction::SetInlineOverlay(v) => st.settings.inline_overlay = v,
                         SettingAction::ToggleAutostart => {
                             let next = !st.autostart_on;
                             if set_autostart_enabled(next).is_ok() {

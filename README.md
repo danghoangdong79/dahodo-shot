@@ -47,8 +47,8 @@ GPU Direct2D · Live Acrylic · CAD Revision Clouds · 1-Click Offline Auto-Reda
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>Snipaste-Grade Capture</h3>
-      Press <code>PrtSc</code> to auto-detect any window (single-click to capture, drag for region) with a real-time <code>4×</code> hardware pixel loupe and live <code>#RRGGBB</code> color picker (<code>C</code> copies <code>#HEX</code>).
+      <h3>Instant In-Place Annotation</h3>
+      Press <code>PrtSc</code> to auto-detect any window or drag a region with a <code>4×</code> <code>#HEX</code> loupe (<code>C</code> copies color). Release the mouse to <strong>annotate directly on screen</strong> with 8 live resize handles &amp; floating glass dock — zero window jump, or switch to Windowed mode anytime in Settings.
     </td>
     <td width="50%" valign="top">
       <h3>Pro Annotations, Clutter-Free UI</h3>
@@ -114,6 +114,7 @@ Start-Process "$dir\dahodo-shot.exe"
 | **Binary & Stack** | OS bundle | ~45 MB (.NET) | ~20 MB (Qt) | **`~1.2 MB` (1 `.exe`, Rust)** |
 | **Idle RAM** | ~50–90 MB | ~60–120 MB | ~35 MB | **`~13 MB`** |
 | **Win11 Live Acrylic + Direct2D** | Basic | WinForms | Custom | **Yes** |
+| **Instant In-Place Markup (No Window Jump)** | — | Optional | Yes | **Yes (Default + Windowed option)** |
 | **Auto Window + `4×` `#HEX` Loupe** | — | Yes | Yes | **Yes** |
 | **Freehand CAD Revision Cloud** | — | — | — | **Yes (`Freehand` & `Box`)** |
 | **1-Click Offline Auto-Redact** | — | — | — | **Yes (API keys, IPs, emails)** |
@@ -139,6 +140,7 @@ Start-Process "$dir\dahodo-shot.exe"
 | `K` | Crop frame inside Editor (`Ctrl+Z` restores full original image) |
 | `B` / `F` | Toggle Studio Backdrop Frame (`Raw` default) · Cycle aspect ratio |
 | `P` | Pin as floating Always-On-Top card (wheel zoom, `Ctrl+Wheel` opacity) |
+| `Enter` / Double-Click *(in-place)* | Copy &amp; discard immediately (right-click outside selection to cancel) |
 | `Ctrl+C` · `Ctrl+S` · `Ctrl+Shift+S` | Copy &amp; discard · Quick Save PNG · Save As... *(or right-click `Save`)* |
 | `Ctrl+Z` · `Ctrl+Y` · `Del` | Undo · Redo · Delete selected item |
 

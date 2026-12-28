@@ -140,7 +140,27 @@ struct OverlayState {
     cur_x: i32,
     cur_y: i32,
     result: Option<RectI>,
+    hold_on_confirm: bool,
+    done: bool,
     closed: bool,
+}
+
+/// Keeps the frozen selection overlay window alive on screen until the Direct2D inline
+/// annotation overlay finishes rendering Frame 0, eliminating any flash between selection & markup.
+pub struct HeldOverlay {
+    hwnd: HWND,
+    pub region: RectI,
+    _state: Box<OverlayState>,
+}
+
+impl Drop for HeldOverlay {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
 }
 
 impl OverlayState {
@@ -409,6 +429,14 @@ unsafe fn draw_pixel_loupe(st: &OverlayState) {
 }
 
 pub fn select_region(cap: &ScreenCapture) -> Option<RectI> {
+    select_region_inner(cap, false).map(|h| h.region)
+}
+
+pub fn select_region_hold(cap: &ScreenCapture) -> Option<HeldOverlay> {
+    select_region_inner(cap, true)
+}
+
+fn select_region_inner(cap: &ScreenCapture, hold_on_confirm: bool) -> Option<HeldOverlay> {
     let w = cap.image.width as i32;
     let h = cap.image.height as i32;
     let px_count = (w as usize) * (h as usize);
@@ -479,6 +507,8 @@ pub fn select_region(cap: &ScreenCapture) -> Option<RectI> {
             cur_x: (pt.x - cap.origin_x).clamp(0, (w - 1).max(0)),
             cur_y: (pt.y - cap.origin_y).clamp(0, (h - 1).max(0)),
             result: None,
+            hold_on_confirm,
+            done: false,
             closed: false,
         });
         st.update_hover_window();
@@ -530,16 +560,30 @@ pub fn select_region(cap: &ScreenCapture) -> Option<RectI> {
         SetForegroundWindow(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
-        while !state.closed && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        while !state.closed && !state.done && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0
+        {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if let Some(region) = state.result
+            && hold_on_confirm
+            && IsWindow(hwnd) != 0
+        {
+            return Some(HeldOverlay {
+                hwnd,
+                region,
+                _state: state,
+            });
         }
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
         }
+        state.result.map(|region| HeldOverlay {
+            hwnd: std::ptr::null_mut(),
+            region,
+            _state: state,
+        })
     }
-
-    state.result
 }
 
 unsafe extern "system" fn overlay_wndproc(
@@ -575,7 +619,10 @@ unsafe extern "system" fn overlay_wndproc(
                         w: st.w,
                         h: st.h,
                     });
-                    DestroyWindow(hwnd);
+                    st.done = true;
+                    if !st.hold_on_confirm {
+                        DestroyWindow(hwnd);
+                    }
                 } else if vk == 0x43 {
                     // Press C during capture -> Snipaste-style #HEX color copy!
                     let (r, g, b) = st.pixel_rgb_at(st.cur_x, st.cur_y);
@@ -630,7 +677,10 @@ unsafe extern "system" fn overlay_wndproc(
                         // Single-click on a highlighted window -> instant 1-click window capture!
                         st.result = Some(win_r);
                     }
-                    DestroyWindow(hwnd);
+                    st.done = true;
+                    if !st.hold_on_confirm || st.result.is_none() {
+                        DestroyWindow(hwnd);
+                    }
                 }
                 0
             }

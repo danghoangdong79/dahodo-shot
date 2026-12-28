@@ -15,7 +15,8 @@ use shot_core::{
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, InvalidateRect, ScreenToClient, UpdateWindow, ValidateRect,
+    CreateSolidBrush, DeleteObject, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, ScreenToClient, UpdateWindow, ValidateRect,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -29,22 +30,27 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, IsWindow, IsZoomed, LoadCursorW,
-    MSG, PostMessageW, RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
-    WM_SIZE, WM_SYSCOMMAND, WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
+    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, IsWindow, IsZoomed, LoadCursorW, MSG, PostMessageW, RegisterClassW, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP,
+    WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 
+use crate::capture::ScreenCapture;
 use crate::clipboard::{copy_image_to_clipboard, copy_text_to_clipboard, read_text_from_clipboard};
 use crate::d2d::{
     D2dColor, D2dRenderer, TextAlign, enable_win11_glass_backdrop, set_window_cloaked,
 };
 use crate::icon::{load_app_icon, render_text_pill_rgba, wide};
 use crate::ocr::{extract_text_native, extract_word_boxes_native};
-use crate::settings_win::{WM_APP_SETTINGS_CHANGED, open_settings_window};
+use crate::overlay::HeldOverlay;
+use crate::settings_win::{
+    WM_APP_SETTINGS_CHANGED, open_settings_window, open_settings_window_topmost,
+};
 use crate::shell_dialogs::{cleanup_old_captures, pick_custom_color, pick_save_png_path};
 
 const WM_APP_OCR_DONE: u32 = WM_APP + 10;
@@ -107,10 +113,48 @@ struct TypingState {
     original_ann: Option<(usize, Annotation)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionHandle {
+    TL,
+    T,
+    TR,
+    R,
+    BR,
+    B,
+    BL,
+    L,
+}
+
+impl RegionHandle {
+    fn cursor_id(self) -> *const u16 {
+        match self {
+            Self::TL | Self::BR => IDC_SIZENWSE,
+            Self::TR | Self::BL => IDC_SIZENESW,
+            Self::L | Self::R => IDC_SIZEWE,
+            Self::T | Self::B => IDC_SIZENS,
+        }
+    }
+}
+
+struct InlineContext {
+    full_image: ImageBuf,
+    origin_x: i32,
+    origin_y: i32,
+    region: RectI,
+    preview_region: Option<RectI>,
+    resizing_edge: Option<RegionHandle>,
+    resize_anchor: RectI,
+    resize_start: PointF,
+    hover_region_handle: Option<RegionHandle>,
+    dock_rect: (f32, f32, f32, f32),
+    mon_bounds: (f32, f32, f32, f32),
+}
+
 struct EditorState {
     d2d: D2dRenderer,
     settings: AppSettings,
     doc: Document,
+    inline: Option<InlineContext>,
     tool: ToolKind,
     color_idx: usize,
     /// Selected annotation index for direct drag / handle resize / bend / delete
@@ -151,6 +195,7 @@ struct EditorState {
     busy_task: Option<&'static str>,
     status_msg: Option<String>,
     pending_pin: Option<ImageBuf>,
+    pending_pin_pos: Option<(i32, i32)>,
     closed: bool,
 }
 
@@ -175,6 +220,7 @@ impl EditorState {
             d2d,
             settings,
             doc,
+            inline: None,
             tool: ToolKind::Arrow,
             color_idx: 0,
             selected_idx: None,
@@ -211,8 +257,186 @@ impl EditorState {
             busy_task: None,
             status_msg: None,
             pending_pin: None,
+            pending_pin_pos: None,
             closed: false,
         })
+    }
+
+    fn new_inline(cap: &ScreenCapture, region: RectI) -> Result<Self, String> {
+        let cropped = cap.image.crop(region);
+        let mut st = Self::new(cropped)?;
+        // Keep pixels 1:1 on the frozen screen during inline editing (beautify applies on export if opted in)
+        st.doc.beautify.enabled = false;
+        let full_w = cap.image.width as f32;
+        let full_h = cap.image.height as f32;
+        st.inline = Some(InlineContext {
+            full_image: cap.image.clone(),
+            origin_x: cap.origin_x,
+            origin_y: cap.origin_y,
+            region,
+            preview_region: None,
+            resizing_edge: None,
+            resize_anchor: region,
+            resize_start: PointF::new(0.0, 0.0),
+            hover_region_handle: None,
+            dock_rect: (0.0, 0.0, 0.0, 0.0),
+            mon_bounds: (0.0, 0.0, full_w, full_h),
+        });
+        Ok(st)
+    }
+
+    fn is_inline(&self) -> bool {
+        self.inline.is_some()
+    }
+
+    fn is_over_dock(&self, mx: f32, my: f32) -> bool {
+        if let Some(ref inl) = self.inline {
+            let (dx, dy, dw, dh) = inl.dock_rect;
+            mx >= dx - 4.0 && mx <= dx + dw + 4.0 && my >= dy - 4.0 && my <= dy + dh + 4.0
+        } else {
+            my <= self.top_band_h
+        }
+    }
+
+    fn hit_test_region_handle(&self, mx: f32, my: f32) -> Option<RegionHandle> {
+        let inl = self.inline.as_ref()?;
+        let r = inl.preview_region.unwrap_or(inl.region);
+        let x1 = r.x as f32;
+        let y1 = r.y as f32;
+        let x2 = (r.x + r.w) as f32;
+        let y2 = (r.y + r.h) as f32;
+        let cx = (x1 + x2) * 0.5;
+        let cy = (y1 + y2) * 0.5;
+        let hr = (9.0 * self.scale).max(8.0);
+        let edge_band = (6.0 * self.scale).max(5.0);
+
+        for (h, px, py) in [
+            (RegionHandle::TL, x1, y1),
+            (RegionHandle::TR, x2, y1),
+            (RegionHandle::BL, x1, y2),
+            (RegionHandle::BR, x2, y2),
+            (RegionHandle::T, cx, y1),
+            (RegionHandle::B, cx, y2),
+            (RegionHandle::L, x1, cy),
+            (RegionHandle::R, x2, cy),
+        ] {
+            if (mx - px).abs() <= hr && (my - py).abs() <= hr {
+                return Some(h);
+            }
+        }
+        // Thin grab strips along the 4 edges (biased slightly outward so interior clicks stay free for drawing!)
+        if mx >= x1 + hr && mx <= x2 - hr {
+            if my >= y1 - edge_band && my <= y1 + edge_band * 0.5 {
+                return Some(RegionHandle::T);
+            }
+            if my >= y2 - edge_band * 0.5 && my <= y2 + edge_band {
+                return Some(RegionHandle::B);
+            }
+        }
+        if my >= y1 + hr && my <= y2 - hr {
+            if mx >= x1 - edge_band && mx <= x1 + edge_band * 0.5 {
+                return Some(RegionHandle::L);
+            }
+            if mx >= x2 - edge_band * 0.5 && mx <= x2 + edge_band {
+                return Some(RegionHandle::R);
+            }
+        }
+        None
+    }
+
+    fn compute_resized_region(
+        anchor: RectI,
+        edge: RegionHandle,
+        dx: i32,
+        dy: i32,
+        max_w: i32,
+        max_h: i32,
+    ) -> RectI {
+        const MIN_SZ: i32 = 24;
+        let mut l = anchor.x;
+        let mut t = anchor.y;
+        let mut r = anchor.x + anchor.w;
+        let mut b = anchor.y + anchor.h;
+
+        match edge {
+            RegionHandle::TL => {
+                l = (l + dx).clamp(0, r - MIN_SZ);
+                t = (t + dy).clamp(0, b - MIN_SZ);
+            }
+            RegionHandle::T => {
+                t = (t + dy).clamp(0, b - MIN_SZ);
+            }
+            RegionHandle::TR => {
+                r = (r + dx).clamp(l + MIN_SZ, max_w);
+                t = (t + dy).clamp(0, b - MIN_SZ);
+            }
+            RegionHandle::R => {
+                r = (r + dx).clamp(l + MIN_SZ, max_w);
+            }
+            RegionHandle::BR => {
+                r = (r + dx).clamp(l + MIN_SZ, max_w);
+                b = (b + dy).clamp(t + MIN_SZ, max_h);
+            }
+            RegionHandle::B => {
+                b = (b + dy).clamp(t + MIN_SZ, max_h);
+            }
+            RegionHandle::BL => {
+                l = (l + dx).clamp(0, r - MIN_SZ);
+                b = (b + dy).clamp(t + MIN_SZ, max_h);
+            }
+            RegionHandle::L => {
+                l = (l + dx).clamp(0, r - MIN_SZ);
+            }
+        }
+        RectI {
+            x: l,
+            y: t,
+            w: (r - l).max(MIN_SZ),
+            h: (b - t).max(MIN_SZ),
+        }
+    }
+
+    fn commit_inline_resize(&mut self, hwnd: HWND) {
+        let Some(ref mut inl) = self.inline else {
+            return;
+        };
+        inl.resizing_edge = None;
+        let Some(new_r) = inl.preview_region.take() else {
+            return;
+        };
+        let old_r = inl.region;
+        if new_r == old_r {
+            self.request_repaint(hwnd);
+            return;
+        }
+        let dx = (new_r.x - old_r.x) as f32;
+        let dy = (new_r.y - old_r.y) as f32;
+        let cropped = inl.full_image.crop(new_r);
+        inl.region = new_r;
+        self.doc.source = cropped;
+        if dx.abs() > 0.0 || dy.abs() > 0.0 {
+            for ann in &mut self.doc.annotations {
+                ann.translate(-dx, -dy);
+            }
+        }
+        self.backdrop_cache = None;
+        self.invalidate_doc();
+        self.set_status(hwnd, format!("{} × {} px", new_r.w, new_r.h));
+    }
+
+    fn render_export_image(&mut self) -> ImageBuf {
+        if self.is_inline() && self.settings.frame_enabled {
+            let prev = self.doc.beautify.enabled;
+            self.doc.beautify.enabled = true;
+            let mut tmp_cache = None;
+            let out = render_final_cached(&self.doc, &mut tmp_cache);
+            self.doc.beautify.enabled = prev;
+            return out;
+        }
+        if self.cached_final.is_none() {
+            self.cached_final = Some(render_final_cached(&self.doc, &mut self.backdrop_cache));
+        }
+        self.cached_final.clone().unwrap()
     }
 
     fn current_color(&self) -> Rgba {
@@ -491,7 +715,11 @@ impl EditorState {
         let cloud_changed = next.cloud_arc != self.settings.cloud_arc;
         self.settings = next;
 
-        self.doc.beautify.enabled = self.settings.frame_enabled;
+        self.doc.beautify.enabled = if self.is_inline() {
+            false
+        } else {
+            self.settings.frame_enabled
+        };
         self.doc.beautify.preset = self.settings.default_frame;
         self.doc.beautify.radius = self.settings.corner_radius;
         self.doc.annotation_shadow = self.settings.annotation_shadow;
@@ -672,10 +900,20 @@ impl EditorState {
         let fx = u * out_w as f32 - ox as f32;
         let fy = v * out_h as f32 - oy as f32;
 
-        if fx < -24.0
-            || fy < -24.0
-            || fx > self.doc.source.width as f32 + 24.0
-            || fy > self.doc.source.height as f32 + 24.0
+        // In Inline Mode, idle clicks outside the selection stay outside; active drags clamp cleanly!
+        let active_interact = self.drawing || self.moving_selected || self.active_handle.is_some();
+        let pad = if self.is_inline() && !active_interact {
+            0.0
+        } else if self.is_inline() {
+            10000.0
+        } else {
+            24.0
+        };
+
+        if fx < -pad
+            || fy < -pad
+            || fx > self.doc.source.width as f32 + pad
+            || fy > self.doc.source.height as f32 + pad
         {
             return None;
         }
@@ -698,6 +936,10 @@ impl EditorState {
     }
 
     fn render_frame(&mut self, hwnd: HWND, cw: i32, ch: i32) {
+        if self.is_inline() {
+            self.render_inline_frame(hwnd, cw, ch);
+            return;
+        }
         let s = self.scale;
         self.top_band_h = 62.0 * s;
         self.status_h = 28.0 * s;
@@ -764,6 +1006,801 @@ impl EditorState {
         self.draw_style_popup_gpu(cw as f32, ch as f32);
 
         self.d2d.end_frame();
+    }
+
+    fn monitor_bounds_local(&self, r: RectI) -> (f32, f32, f32, f32) {
+        let Some(ref inl) = self.inline else {
+            return (0.0, 0.0, 1920.0, 1080.0);
+        };
+        let fw = inl.full_image.width as f32;
+        let fh = inl.full_image.height as f32;
+        let pt = POINT {
+            x: inl.origin_x + r.x + r.w / 2,
+            y: inl.origin_y + r.y + r.h / 2,
+        };
+        unsafe {
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_null() {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    let ml = (mi.rcMonitor.left - inl.origin_x) as f32;
+                    let mt = (mi.rcMonitor.top - inl.origin_y) as f32;
+                    let mr = (mi.rcMonitor.right - inl.origin_x) as f32;
+                    let mb = (mi.rcMonitor.bottom - inl.origin_y) as f32;
+                    return (
+                        ml.clamp(0.0, fw),
+                        mt.clamp(0.0, fh),
+                        mr.clamp(0.0, fw),
+                        mb.clamp(0.0, fh),
+                    );
+                }
+            }
+        }
+        (0.0, 0.0, fw, fh)
+    }
+
+    fn render_inline_frame(&mut self, hwnd: HWND, cw: i32, ch: i32) {
+        let s = self.scale;
+        self.top_band_h = 0.0;
+        self.status_h = 0.0;
+
+        if self.d2d.ensure_target(hwnd, cw as u32, ch as u32).is_err() {
+            return;
+        }
+        if !self.d2d.has_backdrop()
+            && let Some(ref inl) = self.inline
+        {
+            self.d2d.upload_backdrop(&inl.full_image);
+        }
+        if self.cached_final.is_none() || self.bitmap_dirty {
+            let final_img = render_final_cached(&self.doc, &mut self.backdrop_cache);
+            self.d2d.upload_canvas(&final_img);
+            self.cached_final = Some(final_img);
+            self.bitmap_dirty = false;
+        }
+
+        let (base_r, active_r, hover_rh, active_rh) = {
+            let inl = self.inline.as_ref().unwrap();
+            (
+                inl.region,
+                inl.preview_region.unwrap_or(inl.region),
+                inl.hover_region_handle,
+                inl.resizing_edge,
+            )
+        };
+        let mon = self.monitor_bounds_local(active_r);
+        if let Some(ref mut inl) = self.inline {
+            inl.mon_bounds = mon;
+        }
+
+        let w = cw as f32;
+        let h = ch as f32;
+        let rx = active_r.x as f32;
+        let ry = active_r.y as f32;
+        let rw = active_r.w as f32;
+        let rh = active_r.h as f32;
+        self.canvas_rect = (
+            base_r.x as f32,
+            base_r.y as f32,
+            base_r.w as f32,
+            base_r.h as f32,
+        );
+        self.canvas_ratio = 1.0;
+
+        self.d2d.begin_frame_raw();
+
+        // 1. Frozen full desktop backdrop (1:1 pixel-for-pixel)
+        self.d2d.draw_backdrop_bitmap(0.0, 0.0, w, h);
+
+        // 2. Dimmed veil around the active selection rectangle (exact Snipaste/Zalo contrast)
+        let veil = D2dColor::rgba(6, 8, 12, 0.56);
+        if ry > 0.0 {
+            self.d2d.fill_rounded_rect(0.0, 0.0, w, ry, 0.0, veil);
+        }
+        if ry + rh < h {
+            self.d2d
+                .fill_rounded_rect(0.0, ry + rh, w, h - (ry + rh), 0.0, veil);
+        }
+        if rx > 0.0 && rh > 0.0 {
+            self.d2d.fill_rounded_rect(0.0, ry, rx, rh, 0.0, veil);
+        }
+        if rx + rw < w && rh > 0.0 {
+            self.d2d
+                .fill_rounded_rect(rx + rw, ry, w - (rx + rw), rh, 0.0, veil);
+        }
+
+        // 3. Annotated 1:1 canvas bitmap clipped cleanly to active_r (even during live edge resize!)
+        self.d2d.push_clip(rx, ry, rw, rh);
+        if active_rh.is_none() {
+            self.d2d.draw_canvas_bitmap(
+                base_r.x as f32,
+                base_r.y as f32,
+                base_r.w as f32,
+                base_r.h as f32,
+            );
+            if self.drawing {
+                self.draw_live_drag_gpu();
+            }
+            if self.typing.is_some() {
+                self.draw_live_typing_gpu();
+            }
+        } else {
+            // While resizing, keep existing markup anchored over the live desktop preview!
+            self.d2d.draw_canvas_bitmap(
+                base_r.x as f32,
+                base_r.y as f32,
+                base_r.w as f32,
+                base_r.h as f32,
+            );
+        }
+        self.d2d.pop_clip();
+
+        // 4. Crisp 1.5px Accent frame + 8 live resize dots around active selection
+        let accent = self.settings.accent.rgba();
+        let ac = D2dColor::from_shot(accent, 0.96);
+        self.d2d.stroke_rounded_rect(
+            rx - 0.75,
+            ry - 0.75,
+            rw + 1.5,
+            rh + 1.5,
+            0.0,
+            ac,
+            1.5 * s.min(1.4),
+        );
+        let x2 = rx + rw;
+        let y2 = ry + rh;
+        let mx = rx + rw * 0.5;
+        let my = ry + rh * 0.5;
+        for (kind, hx, hy) in [
+            (RegionHandle::TL, rx, ry),
+            (RegionHandle::T, mx, ry),
+            (RegionHandle::TR, x2, ry),
+            (RegionHandle::R, x2, my),
+            (RegionHandle::BR, x2, y2),
+            (RegionHandle::B, mx, y2),
+            (RegionHandle::BL, rx, y2),
+            (RegionHandle::L, rx, my),
+        ] {
+            let hot = active_rh == Some(kind) || hover_rh == Some(kind);
+            let hr = (if hot { 4.8 } else { 3.6 }) * s;
+            self.d2d.fill_circle(
+                hx,
+                hy,
+                hr,
+                if hot {
+                    ac
+                } else {
+                    D2dColor::rgba(255, 255, 255, 0.98)
+                },
+            );
+            self.d2d.stroke_circle(
+                hx,
+                hy,
+                hr,
+                if hot {
+                    D2dColor::rgba(14, 16, 20, 0.92)
+                } else {
+                    ac
+                },
+                1.3 * s.min(1.4),
+            );
+        }
+
+        // 5. Interactive annotation handles (Arrow endpoints/curve midpoint, Rect corners, Delete ×)
+        if active_rh.is_none() && !self.drawing && self.typing.is_none() {
+            self.draw_selection_handles_gpu();
+        }
+
+        // 6. Dimension pill above top-left corner of selection (auto-tucks inside if near top edge)
+        let dim_badge = format!("{} × {} px", active_r.w, active_r.h);
+        let bw = 88.0 * s;
+        let bh = 24.0 * s;
+        let (ml, mt, mr, _mb) = mon;
+        let bx = rx.clamp(ml + 8.0 * s, (mr - bw - 8.0 * s).max(ml + 8.0 * s));
+        let by = if ry >= mt + bh + 8.0 * s {
+            ry - bh - 6.0 * s
+        } else {
+            ry + 8.0 * s
+        };
+        self.d2d
+            .fill_rounded_rect(bx, by, bw, bh, 7.0 * s, D2dColor::rgba(14, 17, 21, 0.88));
+        self.d2d.stroke_rounded_rect(
+            bx + 0.5,
+            by + 0.5,
+            bw - 1.0,
+            bh - 1.0,
+            7.0 * s,
+            D2dColor::rgba(255, 255, 255, 0.14),
+            1.0,
+        );
+        self.d2d.draw_text(
+            &dim_badge,
+            bx,
+            by,
+            bw,
+            bh,
+            11.0 * s,
+            600,
+            TextAlign::Center,
+            D2dColor::rgba(244, 246, 250, 0.94),
+        );
+
+        // 7. Twin Floating Smoked-Glass Dock anchored cleanly to selection (hidden while resizing edge)
+        if active_rh.is_none() {
+            self.draw_inline_dock_gpu(active_r, mon);
+            self.draw_inline_toast_gpu(mon);
+            self.draw_style_popup_gpu(w, h);
+        } else {
+            self.buttons.clear();
+            self.popup_buttons.clear();
+        }
+
+        self.d2d.end_frame();
+    }
+
+    fn draw_inline_dock_gpu(&mut self, active_r: RectI, mon: (f32, f32, f32, f32)) {
+        let s = self.scale;
+        self.buttons.clear();
+
+        let pill_h = 44.0 * s;
+        let pill_rad = pill_h * 0.5;
+        let pad_in = 5.0 * s;
+        let btn_s = pill_h - pad_in * 2.0; // 34px concentric
+        let btn_rad = btn_s * 0.5;
+        let gap = 3.0 * s;
+        let sw_d = 14.0 * s;
+        let sw_gap = 6.0 * s;
+        let color_pad_r = 10.0 * s;
+
+        let n_tools = ToolKind::ALL.len() as f32;
+        let n_colors = self.settings.palette.len() as f32;
+        let left_w = pad_in
+            + n_tools * btn_s
+            + (n_tools - 1.0) * gap
+            + 14.0 * s
+            + n_colors * sw_d
+            + (n_colors - 1.0) * sw_gap
+            + color_pad_r;
+
+        let pin_w = 42.0 * s;
+        let save_w = 46.0 * s;
+        let copy_w = 64.0 * s;
+        // Right pill in Inline Mode: Undo · Shield | Pin · Save · Settings · Copy · Close(×)
+        let right_w = pad_in * 2.0
+            + btn_s * 2.0
+            + gap
+            + 10.0 * s
+            + pin_w
+            + save_w
+            + btn_s
+            + copy_w
+            + btn_s
+            + 5.0 * gap;
+
+        let dock_gap = 10.0 * s;
+        let total_w = left_w + dock_gap + right_w;
+        let (ml, mt, mr, mb) = mon;
+        let margin = 10.0 * s;
+        let rx = active_r.x as f32;
+        let ry = active_r.y as f32;
+        let rw = active_r.w as f32;
+        let rh = active_r.h as f32;
+
+        // Smart Snipaste/Zalo placement: right-aligned under selection -> flip above -> tuck inside bottom
+        let start_x = (rx + rw - total_w)
+            .clamp(ml + margin, (mr - total_w - margin).max(ml + margin))
+            .round();
+        let pill_y = if ry + rh + 10.0 * s + pill_h + margin <= mb {
+            (ry + rh + 10.0 * s).round()
+        } else if ry - 10.0 * s - pill_h >= mt + margin {
+            (ry - 10.0 * s - pill_h).round()
+        } else {
+            (ry + rh - pill_h - 14.0 * s)
+                .clamp(mt + margin, (mb - pill_h - margin).max(mt + margin))
+                .round()
+        };
+        let btn_y = pill_y + pad_in;
+
+        if let Some(ref mut inl) = self.inline {
+            inl.dock_rect = (start_x, pill_y, total_w, pill_h);
+        }
+
+        let accent = self.settings.accent.rgba();
+        let tr = self.settings.language.strings();
+
+        // 1. Left Smoked-Glass Pill (8 Tools + 7 Colors)
+        self.d2d.fill_rounded_rect(
+            start_x - 2.0 * s,
+            pill_y + 4.0 * s,
+            left_w + 4.0 * s,
+            pill_h + 4.0 * s,
+            pill_rad + 2.0 * s,
+            D2dColor::rgba(0, 0, 0, 0.42),
+        );
+        self.d2d.fill_rounded_rect(
+            start_x,
+            pill_y,
+            left_w,
+            pill_h,
+            pill_rad,
+            D2dColor::rgba(16, 19, 23, 0.94),
+        );
+        self.d2d.stroke_rounded_rect(
+            start_x + 0.5,
+            pill_y + 0.5,
+            left_w - 1.0,
+            pill_h - 1.0,
+            pill_rad,
+            D2dColor::rgba(255, 255, 255, 0.16),
+            1.0 * s.min(1.4),
+        );
+
+        let mut x = start_x + pad_in;
+        for tool in ToolKind::ALL {
+            let active = self.tool == tool;
+            let has_menu = matches!(tool, ToolKind::Arrow | ToolKind::Rect | ToolKind::Cloud);
+            let idx = self.buttons.len();
+            let hovered = self.hover_btn == Some(idx);
+            self.buttons.push(HitBtn {
+                x,
+                y: btn_y,
+                w: btn_s,
+                h: btn_s,
+                action: BtnAction::Tool(tool),
+                tooltip: tr.tool_hint(tool),
+            });
+            if active {
+                self.d2d.fill_rounded_rect(
+                    x,
+                    btn_y,
+                    btn_s,
+                    btn_s,
+                    btn_rad,
+                    D2dColor::rgba(255, 255, 255, 0.16),
+                );
+            } else if hovered {
+                self.d2d.fill_rounded_rect(
+                    x,
+                    btn_y,
+                    btn_s,
+                    btn_s,
+                    btn_rad,
+                    D2dColor::rgba(255, 255, 255, 0.08),
+                );
+            }
+            let fg = if active {
+                D2dColor::rgba(255, 255, 255, 1.0)
+            } else {
+                D2dColor::rgba(202, 208, 218, 0.86)
+            };
+            let icon_y = if has_menu { btn_y - 1.0 * s } else { btn_y };
+            self.draw_tool_icon_gpu(tool, x, icon_y, btn_s, fg);
+            if has_menu {
+                let dot_col = if active {
+                    D2dColor::from_shot(accent, 0.96)
+                } else {
+                    D2dColor::rgba(196, 204, 218, 0.48)
+                };
+                self.d2d
+                    .fill_circle(x + btn_s * 0.5, btn_y + btn_s - 4.0 * s, 1.35 * s, dot_col);
+            }
+            x += btn_s + gap;
+        }
+
+        // Divider
+        x += 4.0 * s;
+        self.d2d.fill_rounded_rect(
+            x,
+            btn_y + 7.0 * s,
+            1.0,
+            btn_s - 14.0 * s,
+            0.5,
+            D2dColor::rgba(255, 255, 255, 0.13),
+        );
+        x += 9.0 * s;
+
+        // 7 Customizable Colors
+        let sw_cy = pill_y + pill_h * 0.5;
+        let palette = self.settings.palette;
+        for (i, col) in palette.iter().enumerate() {
+            let active = self.color_idx == i;
+            let cx = x + sw_d * 0.5;
+            self.buttons.push(HitBtn {
+                x: x - 2.5 * s,
+                y: sw_cy - sw_d * 0.5 - 3.0 * s,
+                w: sw_d + 5.0 * s,
+                h: sw_d + 6.0 * s,
+                action: BtnAction::Color(i),
+                tooltip: tr.tip_color,
+            });
+            self.d2d
+                .fill_circle(cx, sw_cy, sw_d * 0.44, D2dColor::from_shot(*col, 1.0));
+            if active {
+                self.d2d.stroke_circle(
+                    cx,
+                    sw_cy,
+                    sw_d * 0.62,
+                    D2dColor::rgba(255, 255, 255, 0.94),
+                    1.5 * s,
+                );
+            } else if col.is_very_dark() {
+                self.d2d.stroke_circle(
+                    cx,
+                    sw_cy,
+                    sw_d * 0.47,
+                    D2dColor::rgba(255, 255, 255, 0.36),
+                    1.0 * s,
+                );
+            }
+            x += sw_d + sw_gap;
+        }
+
+        // 2. Right Smoked-Glass Pill
+        let rx_start = start_x + left_w + dock_gap;
+        self.d2d.fill_rounded_rect(
+            rx_start - 2.0 * s,
+            pill_y + 4.0 * s,
+            right_w + 4.0 * s,
+            pill_h + 4.0 * s,
+            pill_rad + 2.0 * s,
+            D2dColor::rgba(0, 0, 0, 0.42),
+        );
+        self.d2d.fill_rounded_rect(
+            rx_start,
+            pill_y,
+            right_w,
+            pill_h,
+            pill_rad,
+            D2dColor::rgba(16, 19, 23, 0.94),
+        );
+        self.d2d.stroke_rounded_rect(
+            rx_start + 0.5,
+            pill_y + 0.5,
+            right_w - 1.0,
+            pill_h - 1.0,
+            pill_rad,
+            D2dColor::rgba(255, 255, 255, 0.16),
+            1.0 * s.min(1.4),
+        );
+        let mut bx = rx_start + pad_in;
+
+        // Undo
+        {
+            let idx = self.buttons.len();
+            let hovered = self.hover_btn == Some(idx);
+            let enabled = self.doc.can_undo();
+            self.buttons.push(HitBtn {
+                x: bx,
+                y: btn_y,
+                w: btn_s,
+                h: btn_s,
+                action: BtnAction::Undo,
+                tooltip: tr.tip_undo,
+            });
+            if hovered && enabled {
+                self.d2d.fill_rounded_rect(
+                    bx,
+                    btn_y,
+                    btn_s,
+                    btn_s,
+                    btn_rad,
+                    D2dColor::rgba(255, 255, 255, 0.10),
+                );
+            }
+            self.d2d.draw_fluent_icon(
+                "\u{E7A7}",
+                bx,
+                btn_y,
+                btn_s,
+                btn_s,
+                14.0 * s,
+                if enabled {
+                    D2dColor::rgba(232, 236, 242, 0.92)
+                } else {
+                    D2dColor::rgba(130, 136, 148, 0.40)
+                },
+            );
+            bx += btn_s + gap;
+        }
+
+        // 1-Click Auto-Redact Shield
+        {
+            let idx = self.buttons.len();
+            let hovered = self.hover_btn == Some(idx);
+            let busy = self.busy_task.is_some();
+            self.buttons.push(HitBtn {
+                x: bx,
+                y: btn_y,
+                w: btn_s,
+                h: btn_s,
+                action: BtnAction::AutoRedact,
+                tooltip: tr.tip_auto_redact,
+            });
+            if hovered || busy {
+                self.d2d.fill_rounded_rect(
+                    bx,
+                    btn_y,
+                    btn_s,
+                    btn_s,
+                    btn_rad,
+                    D2dColor::rgba(255, 255, 255, 0.11),
+                );
+            }
+            self.d2d.draw_shield_redact_icon(
+                bx,
+                btn_y - 1.0 * s,
+                btn_s,
+                if hovered || busy {
+                    D2dColor::from_shot(accent, 1.0)
+                } else {
+                    D2dColor::rgba(222, 228, 238, 0.90)
+                },
+                s,
+            );
+            self.d2d.fill_circle(
+                bx + btn_s * 0.5,
+                btn_y + btn_s - 4.0 * s,
+                1.35 * s,
+                if hovered || busy {
+                    D2dColor::from_shot(accent, 0.96)
+                } else {
+                    D2dColor::rgba(196, 204, 218, 0.48)
+                },
+            );
+            bx += btn_s + 4.0 * s;
+        }
+
+        // Divider
+        self.d2d.fill_rounded_rect(
+            bx,
+            btn_y + 7.0 * s,
+            1.0,
+            btn_s - 14.0 * s,
+            0.5,
+            D2dColor::rgba(255, 255, 255, 0.13),
+        );
+        bx += 6.0 * s;
+
+        // Pin
+        {
+            let idx = self.buttons.len();
+            let hovered = self.hover_btn == Some(idx);
+            self.buttons.push(HitBtn {
+                x: bx,
+                y: btn_y,
+                w: pin_w,
+                h: btn_s,
+                action: BtnAction::Pin,
+                tooltip: tr.tip_pin,
+            });
+            if hovered {
+                self.d2d.fill_rounded_rect(
+                    bx,
+                    btn_y,
+                    pin_w,
+                    btn_s,
+                    btn_rad,
+                    D2dColor::rgba(255, 255, 255, 0.10),
+                );
+            }
+            self.d2d.draw_text(
+                tr.dock_pin,
+                bx,
+                btn_y,
+                pin_w,
+                btn_s,
+                12.5 * s,
+                500,
+                TextAlign::Center,
+                D2dColor::rgba(228, 232, 240, 0.92),
+            );
+            bx += pin_w + gap;
+        }
+
+        // Save
+        {
+            let idx = self.buttons.len();
+            let hovered = self.hover_btn == Some(idx);
+            self.buttons.push(HitBtn {
+                x: bx,
+                y: btn_y,
+                w: save_w,
+                h: btn_s,
+                action: BtnAction::Save,
+                tooltip: tr.tip_save,
+            });
+            if hovered {
+                self.d2d.fill_rounded_rect(
+                    bx,
+                    btn_y,
+                    save_w,
+                    btn_s,
+                    btn_rad,
+                    D2dColor::rgba(255, 255, 255, 0.10),
+                );
+            }
+            self.d2d.draw_text(
+                tr.dock_save,
+                bx,
+                btn_y,
+                save_w,
+                btn_s,
+                12.5 * s,
+                500,
+                TextAlign::Center,
+                D2dColor::rgba(228, 232, 240, 0.92),
+            );
+            bx += save_w + gap;
+        }
+
+        // Settings gear
+        {
+            let idx = self.buttons.len();
+            let hovered = self.hover_btn == Some(idx);
+            self.buttons.push(HitBtn {
+                x: bx,
+                y: btn_y,
+                w: btn_s,
+                h: btn_s,
+                action: BtnAction::OpenSettings,
+                tooltip: tr.tip_settings,
+            });
+            if hovered {
+                self.d2d.fill_rounded_rect(
+                    bx,
+                    btn_y,
+                    btn_s,
+                    btn_s,
+                    btn_rad,
+                    D2dColor::rgba(255, 255, 255, 0.11),
+                );
+            }
+            self.d2d.draw_fluent_icon(
+                "\u{E713}",
+                bx,
+                btn_y,
+                btn_s,
+                btn_s,
+                14.5 * s,
+                if hovered {
+                    D2dColor::from_shot(accent, 1.0)
+                } else {
+                    D2dColor::rgba(214, 220, 230, 0.90)
+                },
+            );
+            bx += btn_s + gap;
+        }
+
+        // Copy CTA pill
+        {
+            let idx = self.buttons.len();
+            let hovered = self.hover_btn == Some(idx);
+            self.buttons.push(HitBtn {
+                x: bx,
+                y: btn_y,
+                w: copy_w,
+                h: btn_s,
+                action: BtnAction::Copy,
+                tooltip: tr.tip_copy,
+            });
+            self.d2d.fill_rounded_rect(
+                bx,
+                btn_y,
+                copy_w,
+                btn_s,
+                btn_rad,
+                D2dColor::from_shot(accent, if hovered { 0.88 } else { 1.0 }),
+            );
+            let on_accent = if accent.is_bright() {
+                D2dColor::rgba(14, 16, 20, 1.0)
+            } else {
+                D2dColor::rgba(255, 255, 255, 1.0)
+            };
+            self.d2d.draw_text(
+                tr.dock_copy,
+                bx,
+                btn_y,
+                copy_w,
+                btn_s,
+                12.5 * s,
+                600,
+                TextAlign::Center,
+                on_accent,
+            );
+            bx += copy_w + gap;
+        }
+
+        // Cancel / Close × button (familiar Zalo/Snipaste quick-dismiss right on the pill)
+        {
+            let idx = self.buttons.len();
+            let hovered = self.hover_btn == Some(idx);
+            self.buttons.push(HitBtn {
+                x: bx,
+                y: btn_y,
+                w: btn_s,
+                h: btn_s,
+                action: BtnAction::WinClose,
+                tooltip: tr.tip_win_close,
+            });
+            if hovered {
+                self.d2d.fill_rounded_rect(
+                    bx,
+                    btn_y,
+                    btn_s,
+                    btn_s,
+                    btn_rad,
+                    D2dColor::rgba(232, 68, 60, 0.88),
+                );
+            }
+            self.d2d.draw_fluent_icon(
+                "\u{E8BB}",
+                bx,
+                btn_y,
+                btn_s,
+                btn_s,
+                11.0 * s,
+                if hovered {
+                    D2dColor::rgba(255, 255, 255, 1.0)
+                } else {
+                    D2dColor::rgba(196, 202, 212, 0.84)
+                },
+            );
+        }
+    }
+
+    fn draw_inline_toast_gpu(&mut self, mon: (f32, f32, f32, f32)) {
+        let Some(ref inl) = self.inline else {
+            return;
+        };
+        let tr = self.settings.language.strings();
+        let pen_smooth_live = self.drawing && self.tool == ToolKind::Pen && self.pen_smoothed;
+        let msg = if let Some(ref ts) = self.typing {
+            Some(format!("{}px  ·  {}", ts.font_px, tr.hud_typing_hint))
+        } else if let Some(busy) = self.busy_task {
+            Some(busy.to_string())
+        } else if pen_smooth_live {
+            Some(tr.hud_pen_smooth.to_string())
+        } else {
+            self.status_msg.clone()
+        };
+        let Some(text) = msg else {
+            return;
+        };
+        let s = self.scale;
+        let (dx, dy, dw, dh) = inl.dock_rect;
+        let (ml, mt, mr, mb) = mon;
+        let tw = ((text.chars().count() as f32 * 6.8 + 26.0) * s).clamp(130.0 * s, 460.0 * s);
+        let th = 26.0 * s;
+        let tx =
+            (dx + (dw - tw) * 0.5).clamp(ml + 10.0 * s, (mr - tw - 10.0 * s).max(ml + 10.0 * s));
+        let ty = if dy + dh + 8.0 * s + th <= mb - 8.0 * s && self.popup.is_none() {
+            dy + dh + 8.0 * s
+        } else {
+            (dy - th - 8.0 * s).max(mt + 8.0 * s)
+        };
+        self.d2d
+            .fill_rounded_rect(tx, ty, tw, th, th * 0.5, D2dColor::rgba(14, 17, 21, 0.92));
+        self.d2d.stroke_rounded_rect(
+            tx + 0.5,
+            ty + 0.5,
+            tw - 1.0,
+            th - 1.0,
+            th * 0.5,
+            D2dColor::from_shot(self.settings.accent.rgba(), 0.72),
+            1.0,
+        );
+        self.d2d.draw_text(
+            &text,
+            tx + 10.0 * s,
+            ty,
+            tw - 20.0 * s,
+            th,
+            11.2 * s,
+            500,
+            TextAlign::Center,
+            D2dColor::rgba(244, 246, 250, 0.96),
+        );
     }
 
     fn draw_live_crop_gpu(&mut self) {
@@ -1674,12 +2711,40 @@ impl EditorState {
             PopupKind::Privacy => pad * 2.0 + tw * 2.0 + gap,
         };
 
-        let min_x = 12.0 * s;
-        let max_x = (w - pw - 12.0 * s).max(min_x);
+        let (min_x, max_x, min_y, max_y, py) = if let Some(ref inl) = self.inline {
+            let (ml, mt, mr, mb) = inl.mon_bounds;
+            let min_x = ml + 10.0 * s;
+            let max_x = (mr - pw - 10.0 * s).max(min_x);
+            let min_y = mt + 8.0 * s;
+            let max_y = (mb - ph - 8.0 * s).max(min_y);
+            let (_, dy, _, _) = inl.dock_rect;
+            let desired_y = if pop.anchor_y + ph <= mb - 8.0 * s {
+                pop.anchor_y
+            } else {
+                dy - ph - 8.0 * s
+            };
+            (
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+                desired_y.clamp(min_y, max_y).round(),
+            )
+        } else {
+            let min_x = 12.0 * s;
+            let max_x = (w - pw - 12.0 * s).max(min_x);
+            let min_y = self.top_band_h;
+            let max_y = (h - self.status_h - ph - 12.0 * s).max(min_y);
+            (
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+                pop.anchor_y.clamp(min_y, max_y).round(),
+            )
+        };
+        let _ = (min_y, max_y);
         let px = (pop.anchor_x - pw * 0.5).clamp(min_x, max_x).round();
-        let min_y = self.top_band_h;
-        let max_y = (h - self.status_h - ph - 12.0 * s).max(min_y);
-        let py = pop.anchor_y.clamp(min_y, max_y).round();
         self.popup_rect = (px, py, pw, ph);
 
         // Smooth Smoked Obsidian elevated full-capsule pill
@@ -2130,17 +3195,14 @@ impl EditorState {
 
     fn do_copy(&mut self, hwnd: HWND) {
         self.commit_typing(hwnd);
-        if self.cached_final.is_none() {
-            self.cached_final = Some(render_final_cached(&self.doc, &mut self.backdrop_cache));
-        }
-        let final_img = self.cached_final.as_ref().unwrap();
-        match copy_image_to_clipboard(final_img) {
+        let final_img = self.render_export_image();
+        match copy_image_to_clipboard(&final_img) {
             Ok(()) => {
                 // iOS Copy & Discard by default (zero disk clutter); only save if user opted in!
                 if self.settings.auto_save_on_copy {
                     let dir = self.settings.resolved_save_dir();
                     let path = dir.join(format_capture_filename());
-                    let _ = save_png(final_img, &path);
+                    let _ = save_png(&final_img, &path);
                 }
                 unsafe {
                     DestroyWindow(hwnd);
@@ -2152,29 +3214,26 @@ impl EditorState {
 
     fn do_pin(&mut self, hwnd: HWND) {
         self.commit_typing(hwnd);
-        if self.cached_final.is_none() {
-            self.cached_final = Some(render_final_cached(&self.doc, &mut self.backdrop_cache));
-        }
-        if let Some(img) = self.cached_final.clone() {
-            let _ = copy_image_to_clipboard(&img);
-            self.pending_pin = Some(img);
-            unsafe { DestroyWindow(hwnd) };
-        }
+        let img = self.render_export_image();
+        let _ = copy_image_to_clipboard(&img);
+        self.pending_pin = Some(img);
+        self.pending_pin_pos = self
+            .inline
+            .as_ref()
+            .map(|inl| (inl.origin_x + inl.region.x, inl.origin_y + inl.region.y));
+        unsafe { DestroyWindow(hwnd) };
     }
 
     fn do_save(&mut self, hwnd: HWND) {
         self.commit_typing(hwnd);
-        if self.cached_final.is_none() {
-            self.cached_final = Some(render_final_cached(&self.doc, &mut self.backdrop_cache));
-        }
-        let final_img = self.cached_final.as_ref().unwrap();
+        let final_img = self.render_export_image();
         let dir = self.settings.resolved_save_dir();
         let fname = format_capture_filename();
         let path = dir.join(&fname);
         let tr = self.settings.language.strings();
-        match save_png(final_img, &path) {
+        match save_png(&final_img, &path) {
             Ok(()) => {
-                let _ = copy_image_to_clipboard(final_img);
+                let _ = copy_image_to_clipboard(&final_img);
                 if self.settings.auto_clean_days > 0 {
                     let clean_dir = dir.clone();
                     let days = self.settings.auto_clean_days;
@@ -2190,20 +3249,17 @@ impl EditorState {
 
     fn do_save_as(&mut self, hwnd: HWND) {
         self.commit_typing(hwnd);
-        if self.cached_final.is_none() {
-            self.cached_final = Some(render_final_cached(&self.doc, &mut self.backdrop_cache));
-        }
+        let final_img = self.render_export_image();
         let default_dir = self.settings.resolved_save_dir();
         let _ = std::fs::create_dir_all(&default_dir);
         let default_name = format_capture_filename();
         let Some(chosen) = pick_save_png_path(hwnd, &default_dir, &default_name) else {
             return;
         };
-        let final_img = self.cached_final.as_ref().unwrap();
         let tr = self.settings.language.strings();
-        match save_png(final_img, &chosen) {
+        match save_png(&final_img, &chosen) {
             Ok(()) => {
-                let _ = copy_image_to_clipboard(final_img);
+                let _ = copy_image_to_clipboard(&final_img);
                 let name = chosen
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -2263,6 +3319,87 @@ fn format_capture_filename() -> String {
         "DahodoShot_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.png",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     )
+}
+
+/// Direct Zalo/Snipaste-style in-place overlay annotation right on the frozen desktop!
+/// Renders GPU Frame 0 while cloaked over `held`, uncloaks cleanly, and drops `held` underneath
+/// for a 0 ms flash-free handoff. Returns `Some((pinned_image, screen_pos))` if user clicks Pin.
+pub fn open_inline_overlay(
+    cap: &ScreenCapture,
+    held: HeldOverlay,
+) -> Option<(ImageBuf, (i32, i32))> {
+    let Ok(mut state) = EditorState::new_inline(cap, held.region).map(Box::new) else {
+        drop(held);
+        return None;
+    };
+
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let cls = wide("DahodoShotInlineOverlayV86");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(editor_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: cls.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let w = cap.image.width as i32;
+        let h = cap.image.height as i32;
+        let ptr = &mut *state as *mut EditorState;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cls.as_ptr(),
+            wide("Dahodo Shot").as_ptr(),
+            WS_POPUP,
+            cap.origin_x,
+            cap.origin_y,
+            w,
+            h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            ptr as *const c_void,
+        );
+        if hwnd.is_null() {
+            drop(held);
+            return None;
+        }
+
+        set_window_cloaked(hwnd, true);
+        let dpi = GetDpiForWindow(hwnd);
+        state.scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+        state.render_frame(hwnd, w, h);
+
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        set_window_cloaked(hwnd, false);
+        SetForegroundWindow(hwnd);
+        // Destroy the underlying GDI selection overlay ONLY AFTER our GPU Frame 0 is live on top!
+        drop(held);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while !state.closed && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
+    }
+
+    state.pending_pin.take().map(|img| {
+        let pos = state
+            .pending_pin_pos
+            .unwrap_or((cap.origin_x, cap.origin_y));
+        (img, pos)
+    })
 }
 
 pub fn open_editor(image: ImageBuf) -> Option<ImageBuf> {
@@ -2387,6 +3524,9 @@ unsafe extern "system" fn editor_wndproc(
         match msg {
             WM_ERASEBKGND => 1,
             WM_NCHITTEST => {
+                if st.is_inline() {
+                    return HTCLIENT as LRESULT;
+                }
                 let mut pt = POINT {
                     x: (lparam & 0xFFFF) as i16 as i32,
                     y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
@@ -2450,6 +3590,12 @@ unsafe extern "system" fn editor_wndproc(
                         || st.hover_handle == Some(HandleKind::DeleteBtn)
                     {
                         IDC_HAND
+                    } else if let Some(rh) = st
+                        .inline
+                        .as_ref()
+                        .and_then(|i| i.resizing_edge.or(i.hover_region_handle))
+                    {
+                        rh.cursor_id()
                     } else if let Some(h) = st.hover_handle {
                         match h {
                             HandleKind::RectTL | HandleKind::RectBR => IDC_SIZENWSE,
@@ -2594,6 +3740,7 @@ unsafe extern "system" fn editor_wndproc(
                             DestroyWindow(hwnd);
                         }
                     }
+                    k if k == VK_RETURN as u32 && st.is_inline() => st.do_copy(hwnd),
                     k if k == VK_DELETE as u32 || k == VK_BACK as u32 => {
                         if let Some(idx) = st.selected_idx.take()
                             && st.doc.remove_at(idx)
@@ -2633,7 +3780,7 @@ unsafe extern "system" fn editor_wndproc(
                     0x4E => select_tool(st, hwnd, ToolKind::Step),
                     0x44 => select_tool(st, hwnd, ToolKind::Pen),
                     0x58 => select_tool(st, hwnd, ToolKind::Blur),
-                    0x4B => {
+                    0x4B if !st.is_inline() => {
                         st.crop_mode = !st.crop_mode;
                         st.selected_idx = None;
                         st.popup = None;
@@ -2677,6 +3824,24 @@ unsafe extern "system" fn editor_wndproc(
             WM_MOUSEMOVE => {
                 let mx = (lparam & 0xFFFF) as i16 as f32;
                 let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+
+                // 0. Active Inline Selection Box Edge/Corner Resize
+                if let Some(ref mut inl) = st.inline
+                    && let Some(edge) = inl.resizing_edge
+                {
+                    let dx = (mx - inl.resize_start.x).round() as i32;
+                    let dy = (my - inl.resize_start.y).round() as i32;
+                    inl.preview_region = Some(EditorState::compute_resized_region(
+                        inl.resize_anchor,
+                        edge,
+                        dx,
+                        dy,
+                        inl.full_image.width as i32,
+                        inl.full_image.height as i32,
+                    ));
+                    st.request_repaint(hwnd);
+                    return 0;
+                }
 
                 // 1. Active Handle Drag (bend arrow curve / re-aim arrow / resize frame corners)
                 if let (Some(idx), Some(hkind)) = (st.selected_idx, st.active_handle) {
@@ -2778,6 +3943,7 @@ unsafe extern "system" fn editor_wndproc(
                 let prev_btn = st.hover_btn;
                 let prev_pop = st.hover_popup_btn;
                 let prev_handle = st.hover_handle;
+                let prev_rh = st.inline.as_ref().and_then(|i| i.hover_region_handle);
 
                 let (px, py, pw, ph) = st.popup_rect;
                 let in_popup =
@@ -2791,7 +3957,8 @@ unsafe extern "system" fn editor_wndproc(
                     None
                 };
 
-                st.hover_btn = if !in_popup && my <= st.top_band_h {
+                let over_dock = st.is_over_dock(mx, my);
+                st.hover_btn = if !in_popup && over_dock {
                     st.buttons
                         .iter()
                         .position(|b| mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h)
@@ -2799,7 +3966,7 @@ unsafe extern "system" fn editor_wndproc(
                     None
                 };
 
-                let src_pt = if !in_popup && my > st.top_band_h && st.hover_btn.is_none() {
+                let src_pt = if !in_popup && !over_dock && st.hover_btn.is_none() {
                     st.window_to_source(mx, my)
                 } else {
                     None
@@ -2824,9 +3991,23 @@ unsafe extern "system" fn editor_wndproc(
                     false
                 };
 
+                let next_rh = if !in_popup
+                    && !over_dock
+                    && st.hover_btn.is_none()
+                    && st.hover_handle.is_none()
+                {
+                    st.hit_test_region_handle(mx, my)
+                } else {
+                    None
+                };
+                if let Some(ref mut inl) = st.inline {
+                    inl.hover_region_handle = next_rh;
+                }
+
                 if st.hover_btn != prev_btn
                     || st.hover_popup_btn != prev_pop
                     || st.hover_handle != prev_handle
+                    || next_rh != prev_rh
                 {
                     st.request_repaint(hwnd);
                 }
@@ -2838,7 +4019,7 @@ unsafe extern "system" fn editor_wndproc(
                 }
                 let mx = (lparam & 0xFFFF) as i16 as f32;
                 let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
-                if my > st.top_band_h
+                if !st.is_over_dock(mx, my)
                     && let Some(pt) = st.window_to_source(mx, my)
                 {
                     // Double-click ArrowMid handle -> reset arrow back to straight!
@@ -2863,6 +4044,12 @@ unsafe extern "system" fn editor_wndproc(
                     // Double-click any Text Note -> edit inline!
                     if let Some(idx) = st.doc.hit_test(pt, st.hit_pad_src()) {
                         let _ = st.open_text_for_edit(hwnd, idx);
+                        return 0;
+                    }
+                    // In Inline Mode, double-clicking empty canvas -> Snipaste/Zalo quick Copy & Close!
+                    if st.is_inline() && st.typing.is_none() {
+                        st.do_copy(hwnd);
+                        return 0;
                     }
                 }
                 0
@@ -2902,7 +4089,7 @@ unsafe extern "system" fn editor_wndproc(
                     closed_popup_kind = Some(pop.kind);
                     st.popup = None;
                     st.hover_popup_btn = None;
-                    if my > st.top_band_h {
+                    if !st.is_over_dock(mx, my) {
                         st.request_repaint(hwnd);
                         return 0;
                     }
@@ -2970,7 +4157,11 @@ unsafe extern "system" fn editor_wndproc(
                         }
                         BtnAction::Save => st.do_save(hwnd),
                         BtnAction::OpenSettings => {
-                            open_settings_window(Some(hwnd as isize));
+                            if st.is_inline() {
+                                open_settings_window_topmost(Some(hwnd as isize), true);
+                            } else {
+                                open_settings_window(Some(hwnd as isize));
+                            }
                         }
                         BtnAction::SetArrowStyle(style) => st.apply_arrow_style(hwnd, style),
                         BtnAction::SetShapeStyle(style) => st.apply_shape_style(hwnd, style),
@@ -3003,6 +4194,20 @@ unsafe extern "system" fn editor_wndproc(
                 // Commit active typing if clicking outside
                 if st.typing.is_some() {
                     st.commit_typing(hwnd);
+                }
+
+                // 2. Inline Selection Box 8-Handle Live Resize (before drawing so rim drags resize smoothly!)
+                if let Some(rh) = st.hit_test_region_handle(mx, my) {
+                    if let Some(ref mut inl) = st.inline {
+                        inl.resizing_edge = Some(rh);
+                        inl.resize_anchor = inl.region;
+                        inl.preview_region = Some(inl.region);
+                        inl.resize_start = PointF::new(mx, my);
+                    }
+                    st.selected_idx = None;
+                    SetCapture(hwnd);
+                    st.request_repaint(hwnd);
+                    return 0;
                 }
 
                 // 3. Direct Manipulation / Crop on Canvas
@@ -3146,7 +4351,7 @@ unsafe extern "system" fn editor_wndproc(
                     return 0;
                 }
                 // Right-click directly on an existing Arrow / Shape / Cloud on the canvas -> select & open its style popover!
-                if my > st.top_band_h
+                if !st.is_over_dock(mx, my)
                     && let Some(pt) = st.window_to_source(mx, my)
                     && let Some(idx) = st.doc.hit_test(pt, st.hit_pad_src())
                 {
@@ -3174,10 +4379,25 @@ unsafe extern "system" fn editor_wndproc(
                     st.popup = None;
                     st.hover_popup_btn = None;
                     st.request_repaint(hwnd);
+                } else if st.is_inline()
+                    && !st.is_over_dock(mx, my)
+                    && st.window_to_source(mx, my).is_none()
+                {
+                    // Snipaste/Zalo quick cancel: right-click outside the selected region closes overlay!
+                    DestroyWindow(hwnd);
                 }
                 0
             }
             WM_LBUTTONUP => {
+                if st
+                    .inline
+                    .as_ref()
+                    .is_some_and(|i| i.resizing_edge.is_some())
+                {
+                    ReleaseCapture();
+                    st.commit_inline_resize(hwnd);
+                    return 0;
+                }
                 if st.active_handle.is_some() {
                     ReleaseCapture();
                     st.active_handle = None;
@@ -3417,5 +4637,33 @@ mod tests {
         assert_eq!((st.doc.source.width, st.doc.source.height), (300, 220));
         assert!(st.doc.undo());
         assert_eq!((st.doc.source.width, st.doc.source.height), (500, 400));
+    }
+
+    #[test]
+    fn inline_region_resize_clamps_cleanly() {
+        let base = RectI {
+            x: 100,
+            y: 120,
+            w: 400,
+            h: 300,
+        };
+        let grown = EditorState::compute_resized_region(base, RegionHandle::BR, 80, 50, 1920, 1080);
+        assert_eq!(
+            grown,
+            RectI {
+                x: 100,
+                y: 120,
+                w: 480,
+                h: 350
+            }
+        );
+        let shifted =
+            EditorState::compute_resized_region(base, RegionHandle::TL, -200, -200, 1920, 1080);
+        assert_eq!(shifted.x, 0);
+        assert_eq!(shifted.y, 0);
+        assert_eq!(shifted.w, 500);
+        assert_eq!(shifted.h, 420);
+        let tiny = EditorState::compute_resized_region(base, RegionHandle::R, -999, 0, 1920, 1080);
+        assert_eq!(tiny.w, 24);
     }
 }

@@ -18,8 +18,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shot_core::{
-    Annotation, Document, find_sensitive_regions, load_png, make_demo_document, render_final,
-    save_png,
+    Annotation, AppSettings, Document, find_sensitive_regions, load_png, make_demo_document,
+    render_final, save_png,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -42,15 +42,26 @@ pub fn run_capture_flow_mode(detach_pin: bool) {
     }
     let _guard = ResetGuard;
 
-    if let Ok(cap) = capture::capture_virtual_screen()
-        && let Some(region) = overlay::select_region(&cap)
-    {
-        let cropped = cap.image.crop(region);
-        if let Some(pinned_img) = editor::open_editor(cropped) {
-            if detach_pin {
-                std::thread::spawn(move || pin::open_pinned(pinned_img));
-            } else {
-                pin::open_pinned(pinned_img);
+    if let Ok(cap) = capture::capture_virtual_screen() {
+        let settings = AppSettings::load();
+        if settings.inline_overlay {
+            if let Some(held) = overlay::select_region_hold(&cap)
+                && let Some((pinned_img, pos)) = editor::open_inline_overlay(&cap, held)
+            {
+                if detach_pin {
+                    std::thread::spawn(move || pin::open_pinned_at(pinned_img, Some(pos)));
+                } else {
+                    pin::open_pinned_at(pinned_img, Some(pos));
+                }
+            }
+        } else if let Some(region) = overlay::select_region(&cap) {
+            let cropped = cap.image.crop(region);
+            if let Some(pinned_img) = editor::open_editor(cropped) {
+                if detach_pin {
+                    std::thread::spawn(move || pin::open_pinned(pinned_img));
+                } else {
+                    pin::open_pinned(pinned_img);
+                }
             }
         }
     }

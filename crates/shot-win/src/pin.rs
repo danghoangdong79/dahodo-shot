@@ -39,6 +39,10 @@ struct PinState {
 }
 
 pub fn open_pinned(image: ImageBuf) {
+    open_pinned_at(image, None);
+}
+
+pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
     let mut bgra = image.data.clone();
     for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
@@ -47,17 +51,21 @@ pub fn open_pinned(image: ImageBuf) {
     unsafe {
         let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
         let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-        let max_w = (sw as f32 * 0.55).max(320.0);
-        let max_h = (sh as f32 * 0.55).max(240.0);
-        let init_zoom = (max_w / image.width.max(1) as f32)
-            .min(max_h / image.height.max(1) as f32)
-            .min(1.0)
-            .clamp(0.25, 1.0);
-
-        let init_w = ((image.width as f32 * init_zoom).round() as i32).max(120);
-        let init_h = ((image.height as f32 * init_zoom).round() as i32).max(80);
-        let wx = (sw - init_w) / 2;
-        let wy = (sh - init_h) / 2;
+        let (init_zoom, init_w, init_h, wx, wy) = if let Some((px, py)) = screen_pos {
+            let iw = (image.width as i32).max(64);
+            let ih = (image.height as i32).max(48);
+            (1.0f32, iw, ih, px, py)
+        } else {
+            let max_w = (sw as f32 * 0.55).max(320.0);
+            let max_h = (sh as f32 * 0.55).max(240.0);
+            let z = (max_w / image.width.max(1) as f32)
+                .min(max_h / image.height.max(1) as f32)
+                .min(1.0)
+                .clamp(0.25, 1.0);
+            let iw = ((image.width as f32 * z).round() as i32).max(120);
+            let ih = ((image.height as f32 * z).round() as i32).max(80);
+            (z, iw, ih, (sw - iw) / 2, (sh - ih) / 2)
+        };
 
         let mut state = Box::new(PinState {
             image,
