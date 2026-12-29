@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
     ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
@@ -166,8 +166,28 @@ fn underlay_of(edge: Edge) -> Option<(f32, f32, D2dColor)> {
     }
 }
 
-impl D2dRenderer {
-    pub fn new() -> Result<Self, String> {
+struct SharedFactories {
+    factory: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    round_stroke: ID2D1StrokeStyle,
+    dashed_stroke: ID2D1StrokeStyle,
+}
+
+thread_local! {
+    static SHARED_FACTORIES: std::cell::RefCell<Option<SharedFactories>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn get_or_init_factories() -> Result<SharedFactories, String> {
+    SHARED_FACTORIES.with(|cell| {
+        if let Some(ref f) = *cell.borrow() {
+            return Ok(SharedFactories {
+                factory: f.factory.clone(),
+                dwrite: f.dwrite.clone(),
+                round_stroke: f.round_stroke.clone(),
+                dashed_stroke: f.dashed_stroke.clone(),
+            });
+        }
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
                 .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
@@ -196,20 +216,45 @@ impl D2dRenderer {
             let dashed_stroke = factory
                 .CreateStrokeStyle(&dash_props, Some(&dashes))
                 .map_err(|e| format!("CreateStrokeStyle(dashed) failed: {e}"))?;
-            Ok(Self {
+            let created = SharedFactories {
+                factory: factory.clone(),
+                dwrite: dwrite.clone(),
+                round_stroke: round_stroke.clone(),
+                dashed_stroke: dashed_stroke.clone(),
+            };
+            *cell.borrow_mut() = Some(created);
+            Ok(SharedFactories {
                 factory,
                 dwrite,
-                rt: None,
-                brush: None,
                 round_stroke,
                 dashed_stroke,
-                formats: HashMap::new(),
-                canvas_bmp: None,
-                bg_bmp: None,
-                bmp_size: (0, 0),
-                rt_size: (0, 0),
             })
         }
+    })
+}
+
+/// Pre-initialize Direct2D and DirectWrite factories on the tray thread so the first
+/// capture-to-editor transition does not pay cold COM initialization cost.
+pub fn warm_up() {
+    let _ = get_or_init_factories();
+}
+
+impl D2dRenderer {
+    pub fn new() -> Result<Self, String> {
+        let f = get_or_init_factories()?;
+        Ok(Self {
+            factory: f.factory,
+            dwrite: f.dwrite,
+            rt: None,
+            brush: None,
+            round_stroke: f.round_stroke,
+            dashed_stroke: f.dashed_stroke,
+            formats: HashMap::new(),
+            canvas_bmp: None,
+            bg_bmp: None,
+            bmp_size: (0, 0),
+            rt_size: (0, 0),
+        })
     }
 
     pub fn ensure_target(&mut self, hwnd_raw: *mut c_void, w: u32, h: u32) -> Result<(), String> {
@@ -244,7 +289,7 @@ impl D2dRenderer {
                 width: w,
                 height: h,
             },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
 
         unsafe {
@@ -262,47 +307,6 @@ impl D2dRenderer {
             self.bg_bmp = None;
         }
         Ok(())
-    }
-
-    pub fn upload_backdrop(&mut self, img: &ImageBuf) {
-        let Some(ref rt) = self.rt else {
-            return;
-        };
-        let mut bgra = vec![0u8; img.data.len()];
-        for (s, d) in img
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
-        {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = 255;
-        }
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        let pitch = img.width * 4;
-        unsafe {
-            if let Ok(bmp) = rt.CreateBitmap(
-                D2D_SIZE_U {
-                    width: img.width,
-                    height: img.height,
-                },
-                Some(bgra.as_ptr() as *const c_void),
-                pitch,
-                &props,
-            ) {
-                self.bg_bmp = Some(bmp);
-            }
-        }
     }
 
     pub fn draw_backdrop_bitmap(&self, x: f32, y: f32, w: f32, h: f32) {
@@ -323,6 +327,38 @@ impl D2dRenderer {
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
+        }
+    }
+
+    /// Upload opaque pre-converted BGRA8 pixels directly to the GPU backdrop bitmap (0 alloc/swap).
+    pub fn upload_backdrop_bgra(&mut self, width: u32, height: u32, bgra: &[u8]) {
+        let Some(ref rt) = self.rt else {
+            return;
+        };
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if bgra.len() < expected || width == 0 || height == 0 {
+            return;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let pitch = width * 4;
+        unsafe {
+            if let Ok(bmp) = rt.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(bgra.as_ptr() as *const c_void),
+                pitch,
+                &props,
+            ) {
+                self.bg_bmp = Some(bmp);
+            }
         }
     }
 

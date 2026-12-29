@@ -12,6 +12,9 @@ use crate::model::{
 /// Default secondary global capture hotkey: `Alt + Shift + S`.
 pub const DEFAULT_HOTKEY_MODS: u32 = 0x0001 | 0x0004; // MOD_ALT | MOD_SHIFT
 pub const DEFAULT_HOTKEY_VK: u32 = 0x53; // 'S'
+/// Default global Pin Clipboard hotkey: `Alt + Shift + P`.
+pub const DEFAULT_PIN_HOTKEY_MODS: u32 = 0x0001 | 0x0004; // MOD_ALT | MOD_SHIFT
+pub const DEFAULT_PIN_HOTKEY_VK: u32 = 0x50; // 'P'
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppSettings {
@@ -37,6 +40,8 @@ pub struct AppSettings {
     pub inline_overlay: bool,
     pub hotkey_mods: u32,
     pub hotkey_vk: u32,
+    pub pin_hotkey_mods: u32,
+    pub pin_hotkey_vk: u32,
     pub auto_save_on_copy: bool,
     pub save_dir: String,
     pub auto_clean_days: u32,
@@ -65,6 +70,8 @@ impl Default for AppSettings {
             inline_overlay: true,
             hotkey_mods: DEFAULT_HOTKEY_MODS,
             hotkey_vk: DEFAULT_HOTKEY_VK,
+            pin_hotkey_mods: DEFAULT_PIN_HOTKEY_MODS,
+            pin_hotkey_vk: DEFAULT_PIN_HOTKEY_VK,
             auto_save_on_copy: false,
             save_dir: String::new(),
             auto_clean_days: 0,
@@ -264,6 +271,16 @@ impl AppSettings {
                         s.hotkey_vk = vk;
                     }
                 }
+                "pin_hotkey_mods" => {
+                    if let Ok(m) = val.parse::<u32>() {
+                        s.pin_hotkey_mods = m & 0x000F;
+                    }
+                }
+                "pin_hotkey_vk" => {
+                    if let Ok(vk) = val.parse::<u32>() {
+                        s.pin_hotkey_vk = vk;
+                    }
+                }
                 "auto_save_on_copy" => s.auto_save_on_copy = val == "true" || val == "1",
                 "save_dir" => s.save_dir = val.to_string(),
                 "auto_clean_days" => {
@@ -341,7 +358,7 @@ impl AppSettings {
             .collect::<Vec<_>>()
             .join(",");
         let body = format!(
-            "settings_version=2\nlanguage={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ncloud_note={}\ntext_scale={}\nlast_tool={}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\ninline_overlay={}\nhotkey_mods={}\nhotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
+            "settings_version=2\nlanguage={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ncloud_note={}\ntext_scale={}\nlast_tool={}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\ninline_overlay={}\nhotkey_mods={}\nhotkey_vk={}\npin_hotkey_mods={}\npin_hotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
             self.language.code(),
             self.accent.code(),
             self.cloud_note,
@@ -354,6 +371,8 @@ impl AppSettings {
             self.inline_overlay,
             self.hotkey_mods,
             self.hotkey_vk,
+            self.pin_hotkey_mods,
+            self.pin_hotkey_vk,
             self.auto_save_on_copy,
             self.save_dir.trim(),
             self.auto_clean_days,
@@ -393,6 +412,8 @@ mod tests {
             inline_overlay: false,
             hotkey_mods: 0x0002 | 0x0004,
             hotkey_vk: 0x41,
+            pin_hotkey_mods: 0,
+            pin_hotkey_vk: 0x72,
             auto_save_on_copy: true,
             save_dir: "C:\\Temp\\Shots".to_string(),
             auto_clean_days: 7,
@@ -404,6 +425,10 @@ mod tests {
         assert_eq!(
             format_hotkey(loaded.hotkey_mods, loaded.hotkey_vk),
             "Ctrl + Shift + A"
+        );
+        assert_eq!(
+            format_hotkey(loaded.pin_hotkey_mods, loaded.pin_hotkey_vk),
+            "F3"
         );
         for lang in Language::ALL {
             assert!(!lang.strings().dock_copy.is_empty());
@@ -427,6 +452,8 @@ mod tests {
         assert_eq!(s.default_frame, BackdropPreset::MidnightSlate);
         assert_eq!(s.arrow_style, ArrowStyle::Dashed);
         assert_eq!(s.last_tool, ToolKind::Arrow);
+        assert_eq!(s.pin_hotkey_mods, DEFAULT_PIN_HOTKEY_MODS);
+        assert_eq!(s.pin_hotkey_vk, DEFAULT_PIN_HOTKEY_VK);
 
         // Once saved by this version, picking the old look again must stick.
         let mut picked = s.clone();

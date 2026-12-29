@@ -8,7 +8,10 @@ pub mod render;
 pub mod textseg;
 
 pub use column::{find_column, has_prices};
-pub use config::{AppSettings, DEFAULT_HOTKEY_MODS, DEFAULT_HOTKEY_VK, format_hotkey};
+pub use config::{
+    AppSettings, DEFAULT_HOTKEY_MODS, DEFAULT_HOTKEY_VK, DEFAULT_PIN_HOTKEY_MODS,
+    DEFAULT_PIN_HOTKEY_VK, format_hotkey,
+};
 pub use i18n::{Language, Strings};
 pub use model::{
     AccentColor, Annotation, ArrowStyle, AspectPreset, BackdropPreset, BeautifyConfig,

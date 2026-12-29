@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use shot_core::{
     AccentColor, AppSettings, ArrowStyle, BackdropPreset, CloudArcSize, CloudMode,
-    DEFAULT_HOTKEY_MODS, DEFAULT_HOTKEY_VK, Language, Rgba, ShapeStyle, StrokeSize, TextNoteStyle,
-    format_hotkey,
+    DEFAULT_HOTKEY_MODS, DEFAULT_HOTKEY_VK, DEFAULT_PIN_HOTKEY_MODS, DEFAULT_PIN_HOTKEY_VK,
+    Language, Rgba, ShapeStyle, StrokeSize, TextNoteStyle, format_hotkey,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -93,6 +93,12 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotkeySlot {
+    Capture,
+    Pin,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum SettingAction {
     Close,
@@ -119,8 +125,8 @@ enum SettingAction {
     SetCornerRadius(f32),
     ToggleShadow,
     ToggleUsePrtSc,
-    RecordHotkey,
-    ResetHotkey,
+    RecordHotkey(HotkeySlot),
+    ResetHotkey(HotkeySlot),
     ResetAll,
 }
 
@@ -139,7 +145,7 @@ struct SettingsState {
     settings: AppSettings,
     autostart_on: bool,
     tab: Tab,
-    recording_hotkey: bool,
+    recording_hotkey: Option<HotkeySlot>,
     zones: Vec<HitZone>,
     hover_zone: Option<usize>,
     drag_bar_h: f32,
@@ -158,7 +164,7 @@ impl SettingsState {
             settings: AppSettings::load(),
             autostart_on: is_autostart_enabled(),
             tab: Tab::General,
-            recording_hotkey: false,
+            recording_hotkey: None,
             zones: Vec::new(),
             hover_zone: None,
             drag_bar_h: 58.0,
@@ -801,7 +807,8 @@ impl SettingsState {
                     SettingAction::ToggleUsePrtSc,
                 );
 
-                let key_label = if self.recording_hotkey {
+                let rec_cap = self.recording_hotkey == Some(HotkeySlot::Capture);
+                let key_label = if rec_cap {
                     tr.key_recording.to_string()
                 } else {
                     format_hotkey(self.settings.hotkey_mods, self.settings.hotkey_vk)
@@ -814,6 +821,26 @@ impl SettingsState {
                     tr.sub_custom_key,
                     &key_label,
                     tr.btn_reset,
+                    HotkeySlot::Capture,
+                    rec_cap,
+                );
+
+                let rec_pin = self.recording_hotkey == Some(HotkeySlot::Pin);
+                let pin_label = if rec_pin {
+                    tr.key_recording.to_string()
+                } else {
+                    format_hotkey(self.settings.pin_hotkey_mods, self.settings.pin_hotkey_vk)
+                };
+                y = self.draw_hotkey_recorder_row(
+                    rx,
+                    y,
+                    cw_in,
+                    tr.row_pin_key,
+                    tr.sub_pin_key,
+                    &pin_label,
+                    tr.btn_reset,
+                    HotkeySlot::Pin,
+                    rec_pin,
                 );
 
                 y += 10.0 * s;
@@ -1376,6 +1403,8 @@ impl SettingsState {
         sub: &str,
         key_text: &str,
         reset_label: &str,
+        slot: HotkeySlot,
+        is_recording: bool,
     ) -> f32 {
         let s = self.scale;
         let pad = 16.0 * s;
@@ -1398,9 +1427,9 @@ impl SettingsState {
             w: rec_w,
             h: bh,
             in_scroll: true,
-            action: SettingAction::RecordHotkey,
+            action: SettingAction::RecordHotkey(slot),
         });
-        let bg = if self.recording_hotkey {
+        let bg = if is_recording {
             D2dColor::rgba(255, 255, 255, 0.05)
         } else if r_hov {
             D2dColor::rgba(255, 255, 255, 0.16)
@@ -1409,7 +1438,7 @@ impl SettingsState {
         };
         self.d2d
             .fill_rounded_rect(rec_x, by, rec_w, bh, 10.0 * s, bg);
-        if self.recording_hotkey {
+        if is_recording {
             self.d2d.stroke_rounded_rect(
                 rec_x + 0.6,
                 by + 0.6,
@@ -1429,7 +1458,7 @@ impl SettingsState {
             12.0 * s,
             600,
             TextAlign::Center,
-            if self.recording_hotkey {
+            if is_recording {
                 D2dColor::from_shot(accent, 1.0)
             } else {
                 D2dColor::rgba(246, 246, 248, 0.96)
@@ -1444,7 +1473,7 @@ impl SettingsState {
             w: rst_w,
             h: bh,
             in_scroll: true,
-            action: SettingAction::ResetHotkey,
+            action: SettingAction::ResetHotkey(slot),
         });
         self.d2d.fill_rounded_rect(
             rst_x,
@@ -1852,9 +1881,9 @@ unsafe extern "system" fn settings_wndproc(
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = wparam as u32;
-                if st.recording_hotkey {
+                if let Some(slot) = st.recording_hotkey {
                     if vk == VK_ESCAPE as u32 {
-                        st.recording_hotkey = false;
+                        st.recording_hotkey = None;
                         st.request_repaint(hwnd);
                         return 0;
                     }
@@ -1864,10 +1893,18 @@ unsafe extern "system" fn settings_wndproc(
                     let mods = current_hotkey_mods();
                     let is_fn_key = (0x70..=0x7B).contains(&vk);
                     if mods != 0 || is_fn_key {
-                        st.settings.hotkey_mods = mods;
-                        st.settings.hotkey_vk = vk;
+                        match slot {
+                            HotkeySlot::Capture => {
+                                st.settings.hotkey_mods = mods;
+                                st.settings.hotkey_vk = vk;
+                            }
+                            HotkeySlot::Pin => {
+                                st.settings.pin_hotkey_mods = mods;
+                                st.settings.pin_hotkey_vk = vk;
+                            }
+                        }
                         st.settings.save();
-                        st.recording_hotkey = false;
+                        st.recording_hotkey = None;
                         st.notify_all();
                         st.request_repaint(hwnd);
                     }
@@ -1893,8 +1930,8 @@ unsafe extern "system" fn settings_wndproc(
                 let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                 if let Some(idx) = st.hit_test(mx, my) {
                     let zone = st.zones[idx];
-                    if !matches!(zone.action, SettingAction::RecordHotkey) {
-                        st.recording_hotkey = false;
+                    if !matches!(zone.action, SettingAction::RecordHotkey(_)) {
+                        st.recording_hotkey = None;
                     }
                     match zone.action {
                         SettingAction::Close => {
@@ -1933,14 +1970,22 @@ unsafe extern "system" fn settings_wndproc(
                             }
                             return 0;
                         }
-                        SettingAction::RecordHotkey => {
-                            st.recording_hotkey = !st.recording_hotkey;
+                        SettingAction::RecordHotkey(slot) => {
+                            st.recording_hotkey = if st.recording_hotkey == Some(slot) {
+                                None
+                            } else {
+                                Some(slot)
+                            };
                             st.request_repaint(hwnd);
                             return 0;
                         }
-                        SettingAction::ResetHotkey => {
+                        SettingAction::ResetHotkey(HotkeySlot::Capture) => {
                             st.settings.hotkey_mods = DEFAULT_HOTKEY_MODS;
                             st.settings.hotkey_vk = DEFAULT_HOTKEY_VK;
+                        }
+                        SettingAction::ResetHotkey(HotkeySlot::Pin) => {
+                            st.settings.pin_hotkey_mods = DEFAULT_PIN_HOTKEY_MODS;
+                            st.settings.pin_hotkey_vk = DEFAULT_PIN_HOTKEY_VK;
                         }
                         SettingAction::SetLanguage(l) => st.settings.language = l,
                         SettingAction::SetInlineOverlay(v) => st.settings.inline_overlay = v,
@@ -2011,8 +2056,8 @@ unsafe extern "system" fn settings_wndproc(
                     st.settings.save();
                     st.notify_all();
                     st.request_repaint(hwnd);
-                } else if st.recording_hotkey {
-                    st.recording_hotkey = false;
+                } else if st.recording_hotkey.is_some() {
+                    st.recording_hotkey = None;
                     st.request_repaint(hwnd);
                 }
                 0

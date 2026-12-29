@@ -16,6 +16,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub struct ScreenCapture {
     pub origin_x: i32,
     pub origin_y: i32,
+    /// Pre-converted opaque BGRA8 pixels ready for zero-copy Direct2D backdrop upload.
+    pub bgra: Vec<u8>,
     pub image: ImageBuf,
 }
 
@@ -83,16 +85,21 @@ pub fn capture_virtual_screen() -> Result<ScreenCapture, String> {
             return Err("GetDIBits failed".into());
         }
 
-        // Convert BGRA -> straight opaque RGBA
+        // Normalize alpha to opaque in BGRA (kept for 0-copy GPU backdrop upload)
+        // and build straight opaque RGBA for crop/OCR/export.
         for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
             px[3] = 255;
+        }
+        let mut rgba = bgra.clone();
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
         }
 
         Ok(ScreenCapture {
             origin_x: vx,
             origin_y: vy,
-            image: ImageBuf::from_rgba(vw as u32, vh as u32, bgra),
+            bgra,
+            image: ImageBuf::from_rgba(vw as u32, vh as u32, rgba),
         })
     }
 }

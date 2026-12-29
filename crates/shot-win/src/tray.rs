@@ -38,15 +38,17 @@ use crate::d2d::{
     D2dColor, D2dRenderer, TextAlign, enable_win11_glass_backdrop, set_window_cloaked,
 };
 use crate::icon::{load_app_icon, wide};
-use crate::run_capture_flow;
 use crate::settings_win::open_settings_window;
 use crate::shell_dialogs::cleanup_old_captures;
+use crate::{pin_clipboard_flow, run_capture_flow};
 
 const WM_TRAY: u32 = WM_USER + 42;
 const WM_APP_TRAY_RELOAD: u32 = WM_APP + 13;
 const HOTKEY_CUSTOM: i32 = 1;
 const HOTKEY_PRTSC: i32 = 2;
+const HOTKEY_PIN_CLIP: i32 = 3;
 const ID_CAPTURE: usize = 1001;
+const ID_PIN_CLIPBOARD: usize = 1005;
 const ID_SETTINGS: usize = 1004;
 const ID_FOLDER: usize = 1002;
 const ID_QUIT: usize = 1003;
@@ -72,6 +74,7 @@ unsafe fn apply_hotkeys_and_tip(hwnd: HWND, update_tip: bool) {
     unsafe {
         UnregisterHotKey(hwnd, HOTKEY_PRTSC);
         UnregisterHotKey(hwnd, HOTKEY_CUSTOM);
+        UnregisterHotKey(hwnd, HOTKEY_PIN_CLIP);
 
         let settings = AppSettings::load();
         let prtsc_ok = if settings.use_prtsc {
@@ -85,6 +88,14 @@ unsafe fn apply_hotkeys_and_tip(hwnd: HWND, update_tip: bool) {
                 HOTKEY_CUSTOM,
                 settings.hotkey_mods | MOD_NOREPEAT,
                 settings.hotkey_vk,
+            );
+        }
+        if settings.pin_hotkey_vk != 0 {
+            let _ = RegisterHotKey(
+                hwnd,
+                HOTKEY_PIN_CLIP,
+                settings.pin_hotkey_mods | MOD_NOREPEAT,
+                settings.pin_hotkey_vk,
             );
         }
 
@@ -193,6 +204,8 @@ pub fn run_tray_loop() {
         let nid = add_tray_icon(hwnd);
 
         apply_hotkeys_and_tip(hwnd, true);
+        // Pre-warm Direct2D/DirectWrite factories on this tray thread for instant first capture.
+        crate::d2d::warm_up();
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -203,6 +216,7 @@ pub fn run_tray_loop() {
         TRAY_HWND.store(0, Ordering::SeqCst);
         UnregisterHotKey(hwnd, HOTKEY_PRTSC);
         UnregisterHotKey(hwnd, HOTKEY_CUSTOM);
+        UnregisterHotKey(hwnd, HOTKEY_PIN_CLIP);
         Shell_NotifyIconW(NIM_DELETE, &nid);
         if !tray_icon.is_null() {
             DestroyIcon(tray_icon);
@@ -234,6 +248,8 @@ unsafe extern "system" fn tray_wndproc(
                 let id = wparam as i32;
                 if id == HOTKEY_PRTSC || id == HOTKEY_CUSTOM {
                     run_capture_flow();
+                } else if id == HOTKEY_PIN_CLIP {
+                    pin_clipboard_flow();
                 }
                 0
             }
@@ -256,6 +272,7 @@ unsafe extern "system" fn tray_wndproc(
             WM_COMMAND => {
                 match wparam & 0xFFFF {
                     ID_CAPTURE => run_capture_flow(),
+                    ID_PIN_CLIPBOARD => pin_clipboard_flow(),
                     ID_SETTINGS => open_settings_window(None),
                     ID_FOLDER => {
                         let dir = AppSettings::load().resolved_save_dir();
@@ -325,11 +342,17 @@ impl TrayMenuState {
         } else {
             format_hotkey(self.settings.hotkey_mods, self.settings.hotkey_vk)
         };
+        let pin_hint = if self.settings.pin_hotkey_vk != 0 {
+            format_hotkey(self.settings.pin_hotkey_mods, self.settings.pin_hotkey_vk)
+                .replace(" + ", "+")
+        } else {
+            String::new()
+        };
 
         self.d2d.begin_frame();
 
         let mut y = pad;
-        let rows: [(&str, &str, &str, usize, bool, bool); 4] = [
+        let rows: [(&str, &str, &str, usize, bool, bool); 5] = [
             (
                 "\u{F407}",
                 tr.tray_capture,
@@ -338,13 +361,21 @@ impl TrayMenuState {
                 true,
                 false,
             ),
+            (
+                "\u{E718}",
+                tr.tray_pin_clipboard,
+                &pin_hint,
+                ID_PIN_CLIPBOARD,
+                false,
+                false,
+            ),
             ("\u{E713}", tr.tray_settings, "", ID_SETTINGS, false, false),
             ("\u{E8B7}", tr.tray_folder, "", ID_FOLDER, false, false),
             ("\u{E7E8}", tr.tray_quit, "", ID_QUIT, false, true),
         ];
 
         for (i, (glyph, label, hint, cmd, is_primary, is_quit)) in rows.into_iter().enumerate() {
-            if i == 3 {
+            if i == 4 {
                 // Hairline separator above Quit
                 y += 3.0 * s;
                 self.d2d.fill_rounded_rect(
@@ -391,7 +422,7 @@ impl TrayMenuState {
             } else {
                 D2dColor::rgba(244, 246, 250, if hov { 1.0 } else { 0.92 })
             };
-            let hint_w = if hint.is_empty() { 0.0 } else { 62.0 * s };
+            let hint_w = if hint.is_empty() { 0.0 } else { 78.0 * s };
             self.d2d.draw_text(
                 label,
                 pad + 34.0 * s,
@@ -472,8 +503,8 @@ fn show_smooth_tray_menu(owner_raw: isize, cursor: POINT) {
         RegisterClassW(&wc);
 
         let sys_scale = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 3.0);
-        let mw = (242.0 * sys_scale).round() as i32;
-        let mh = (162.0 * sys_scale).round() as i32;
+        let mw = (284.0 * sys_scale).round() as i32;
+        let mh = (198.0 * sys_scale).round() as i32;
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
         let margin = (8.0 * sys_scale).round() as i32;

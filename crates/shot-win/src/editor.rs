@@ -167,6 +167,7 @@ impl RegionHandle {
 
 struct InlineContext {
     full_image: ImageBuf,
+    full_bgra: Vec<u8>,
     origin_x: i32,
     origin_y: i32,
     region: RectI,
@@ -266,10 +267,18 @@ fn refresh_note(ann: &mut Annotation, source: &ImageBuf) {
 
 impl EditorState {
     fn new(image: ImageBuf) -> Result<Self, String> {
+        Self::new_with_opts(image, 1.0, false)
+    }
+
+    fn new_with_opts(image: ImageBuf, init_scale: f32, inline_mode: bool) -> Result<Self, String> {
         let d2d = D2dRenderer::new()?;
         let settings = AppSettings::load();
         let mut doc = Document::new(image);
-        doc.beautify.enabled = settings.frame_enabled;
+        doc.beautify.enabled = if inline_mode {
+            false
+        } else {
+            settings.frame_enabled
+        };
         doc.annotation_shadow = settings.annotation_shadow;
 
         let tool = settings.last_tool;
@@ -319,7 +328,7 @@ impl EditorState {
             pending_pin_pos: None,
             closed: false,
         };
-        st.set_mark_scale(1.0);
+        st.set_mark_scale(init_scale);
         Ok(st)
     }
 
@@ -334,8 +343,12 @@ impl EditorState {
     }
 
     fn sync_frame(&mut self) {
-        let light = self.doc.source.is_light();
-        self.doc.beautify.preset = self.settings.default_frame.resolve(light);
+        if self.doc.beautify.enabled {
+            let light = self.doc.source.is_light();
+            self.doc.beautify.preset = self.settings.default_frame.resolve(light);
+        } else {
+            self.doc.beautify.preset = self.settings.default_frame.resolve(false);
+        }
         self.doc.beautify.radius = self.settings.corner_radius * self.doc.mark_scale;
     }
 
@@ -356,15 +369,19 @@ impl EditorState {
         (self.long_edge_logical() * 0.013).clamp(12.0, 19.0) * self.doc.mark_scale
     }
 
-    fn new_inline(cap: &ScreenCapture, region: RectI) -> Result<Self, String> {
+    fn new_inline(cap: ScreenCapture, region: RectI) -> Result<Self, String> {
         let cropped = cap.image.crop(region);
-        let mut st = Self::new(cropped)?;
-        // Keep pixels 1:1 on the frozen screen during inline editing (beautify applies on export if opted in)
-        st.doc.beautify.enabled = false;
+        let center = POINT {
+            x: cap.origin_x + region.x + region.w / 2,
+            y: cap.origin_y + region.y + region.h / 2,
+        };
+        let mon_scale = monitor_scale(center);
+        let mut st = Self::new_with_opts(cropped, mon_scale, true)?;
         let full_w = cap.image.width as f32;
         let full_h = cap.image.height as f32;
         st.inline = Some(InlineContext {
-            full_image: cap.image.clone(),
+            full_image: cap.image,
+            full_bgra: cap.bgra,
             origin_x: cap.origin_x,
             origin_y: cap.origin_y,
             region,
@@ -376,11 +393,6 @@ impl EditorState {
             dock_rect: (0.0, 0.0, 0.0, 0.0),
             mon_bounds: (0.0, 0.0, full_w, full_h),
         });
-        let center = POINT {
-            x: cap.origin_x + region.x + region.w / 2,
-            y: cap.origin_y + region.y + region.h / 2,
-        };
-        st.set_mark_scale(monitor_scale(center));
         Ok(st)
     }
 
@@ -1321,12 +1333,20 @@ impl EditorState {
         if !self.d2d.has_backdrop()
             && let Some(ref inl) = self.inline
         {
-            self.d2d.upload_backdrop(&inl.full_image);
+            self.d2d.upload_backdrop_bgra(
+                inl.full_image.width,
+                inl.full_image.height,
+                &inl.full_bgra,
+            );
         }
-        if self.cached_final.is_none() || self.bitmap_dirty {
+        let has_overlay_canvas = !self.doc.annotations.is_empty() || self.doc.beautify.enabled;
+        if has_overlay_canvas && (self.cached_final.is_none() || self.bitmap_dirty) {
             let final_img = render_final_cached(&self.doc, &mut self.backdrop_cache);
             self.d2d.upload_canvas(&final_img);
             self.cached_final = Some(final_img);
+            self.bitmap_dirty = false;
+        } else if !has_overlay_canvas && self.bitmap_dirty {
+            self.cached_final = None;
             self.bitmap_dirty = false;
         }
 
@@ -1381,28 +1401,23 @@ impl EditorState {
         }
 
         // 3. Annotated 1:1 canvas bitmap clipped cleanly to active_r (even during live edge resize!)
+        // When there are no annotations yet, backdrop already shows the exact 1:1 region pixels.
         self.d2d.push_clip(rx, ry, rw, rh);
-        if active_rh.is_none() {
+        if has_overlay_canvas {
             self.d2d.draw_canvas_bitmap(
                 base_r.x as f32,
                 base_r.y as f32,
                 base_r.w as f32,
                 base_r.h as f32,
             );
+        }
+        if active_rh.is_none() {
             if self.drawing {
                 self.draw_live_drag_gpu();
             }
             if self.typing.is_some() {
                 self.draw_live_typing_gpu();
             }
-        } else {
-            // While resizing, keep existing markup anchored over the live desktop preview!
-            self.d2d.draw_canvas_bitmap(
-                base_r.x as f32,
-                base_r.y as f32,
-                base_r.w as f32,
-                base_r.h as f32,
-            );
         }
         self.d2d.pop_clip();
 
@@ -3894,13 +3909,20 @@ fn format_capture_filename() -> String {
 /// Renders GPU Frame 0 while cloaked over `held`, uncloaks cleanly, and drops `held` underneath
 /// for a 0 ms flash-free handoff. Returns `Some((pinned_image, screen_pos))` if user clicks Pin.
 pub fn open_inline_overlay(
-    cap: &ScreenCapture,
+    cap: ScreenCapture,
     held: HeldOverlay,
 ) -> Option<(ImageBuf, (i32, i32))> {
+    let profile = std::env::var_os("DAHODO_SHOT_PROFILE").is_some();
+    let t0 = std::time::Instant::now();
+    let origin_x = cap.origin_x;
+    let origin_y = cap.origin_y;
+    let w = cap.image.width as i32;
+    let h = cap.image.height as i32;
     let Ok(mut state) = EditorState::new_inline(cap, held.region).map(Box::new) else {
         drop(held);
         return None;
     };
+    let t_state = t0.elapsed();
 
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -3919,16 +3941,14 @@ pub fn open_inline_overlay(
         };
         RegisterClassW(&wc);
 
-        let w = cap.image.width as i32;
-        let h = cap.image.height as i32;
         let ptr = &mut *state as *mut EditorState;
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls.as_ptr(),
             wide("Dahodo Shot").as_ptr(),
             WS_POPUP,
-            cap.origin_x,
-            cap.origin_y,
+            origin_x,
+            origin_y,
             w,
             h,
             std::ptr::null_mut(),
@@ -3940,18 +3960,31 @@ pub fn open_inline_overlay(
             drop(held);
             return None;
         }
+        let t_win = t0.elapsed();
 
         set_window_cloaked(hwnd, true);
         let dpi = GetDpiForWindow(hwnd);
         state.scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
         state.render_frame(hwnd, w, h);
+        let t_frame0 = t0.elapsed();
 
         ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
+        // Frame 0 is already presented into the swapchain: suppress redundant WM_PAINT.
+        ValidateRect(hwnd, std::ptr::null());
         set_window_cloaked(hwnd, false);
         SetForegroundWindow(hwnd);
         // Destroy the underlying GDI selection overlay ONLY AFTER our GPU Frame 0 is live on top!
         drop(held);
+
+        if profile {
+            eprintln!(
+                "[profile] state={:.1}ms win={:.1}ms frame0={:.1}ms total={:.1}ms",
+                t_state.as_secs_f64() * 1000.0,
+                (t_win - t_state).as_secs_f64() * 1000.0,
+                (t_frame0 - t_win).as_secs_f64() * 1000.0,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while !state.closed && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -3965,9 +3998,7 @@ pub fn open_inline_overlay(
     }
 
     state.pending_pin.take().map(|img| {
-        let pos = state
-            .pending_pin_pos
-            .unwrap_or((cap.origin_x, cap.origin_y));
+        let pos = state.pending_pin_pos.unwrap_or((origin_x, origin_y));
         (img, pos)
     })
 }

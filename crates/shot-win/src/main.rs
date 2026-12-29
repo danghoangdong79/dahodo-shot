@@ -45,7 +45,7 @@ pub fn run_capture_flow_mode(detach_pin: bool) {
         let settings = AppSettings::load();
         if settings.inline_overlay {
             if let Some(held) = overlay::select_region_hold(&cap)
-                && let Some((pinned_img, pos)) = editor::open_inline_overlay(&cap, held)
+                && let Some((pinned_img, pos)) = editor::open_inline_overlay(cap, held)
             {
                 if detach_pin {
                     std::thread::spawn(move || pin::open_pinned_at(pinned_img, Some(pos)));
@@ -68,6 +68,12 @@ pub fn run_capture_flow_mode(detach_pin: bool) {
 
 pub fn run_capture_flow() {
     run_capture_flow_mode(true);
+}
+
+pub fn pin_clipboard_flow() {
+    if let Some(img) = clipboard::read_image_from_clipboard() {
+        std::thread::spawn(move || pin::open_pinned(img));
+    }
 }
 
 fn main() {
@@ -175,6 +181,11 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(120));
             while settings_win::is_settings_open() {
                 std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        }
+        Some("--pin-clipboard") => {
+            if let Some(img) = clipboard::read_image_from_clipboard() {
+                pin::open_pinned(img);
             }
         }
         Some("--try") | Some("--capture") => {
