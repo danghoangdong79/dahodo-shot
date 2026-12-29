@@ -30,7 +30,7 @@ A native Windows screenshot tool in one small file, under 2 MB. Everything runs 
 
 1. **`PrtSc`** to capture a window or drag a region. You edit right where you captured, or in a window if you prefer.
 2. **`Shift+X`** to find and mask phone numbers, emails and keys. For [prices](#hide-prices), press `X` and click one.
-3. Mark it up: [revision clouds with notes](#clouds-and-notes), arrows you can bend, step numbers, highlighter, crop.
+3. Mark it up: [revision clouds with notes](#clouds-and-notes), arrows you can bend, step numbers, highlighter, crop. The app remembers the last tool you picked.
 4. **`Enter`** copies and closes. No file is left on your desktop unless you ask for one.
 
 <div align="center">
@@ -100,7 +100,7 @@ Start-Process "$dir\dahodo-shot.exe"
 ## Also in the box
 
 - `4×` magnifier with `#HEX` colour picker during capture (`C` copies the colour)
-- Pin a capture on top of other windows (`P`)
+- Pin a capture (`P`) or any clipboard image (`Alt+Shift+P`, customizable in **Settings → Shortcuts**) on top — drag corners to resize, wheel or `+`/`-`/`0` to zoom
 - Copy text out of an image (right-click the shield, or `O`)
 - English, Tiếng Việt, 中文, 日本語
 - No account, no telemetry. Settings are a text file in `%APPDATA%\DahodoShot\settings.ini`
@@ -145,7 +145,8 @@ Checked in December 2026 against the [Snipping Tool](https://support.microsoft.c
 | Mouse wheel on a note | Text size, remembered for next time |
 | `K` | Crop (window mode) |
 | `B`, `F` | Background frame, aspect ratio |
-| `P` | Pin on top (wheel to zoom, `Ctrl`+wheel for opacity) |
+| `P` | Pin on top (drag corners to resize, wheel or `+`/`-`/`0` to zoom, `Ctrl`+wheel for opacity) |
+| `Alt+Shift+P` | Pin an image from the clipboard (customizable in Settings → Shortcuts) |
 | `C` during capture | Copy the colour under the cursor |
 
 </details>
