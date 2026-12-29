@@ -29,9 +29,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowLongW, GetWindowRect, IDC_CROSS, IsIconic, IsWindow,
     IsWindowVisible, LoadCursorW, MSG, RegisterClassW, SW_SHOW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
+    WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::capture::ScreenCapture;
@@ -124,7 +124,7 @@ struct OverlayState {
     lang: Language,
     windows: Vec<RectI>,
     hover_win: Option<RectI>,
-    rgba_pixels: Vec<u8>,
+    bright_ptr: *const u8,
     dim_dc: HDC,
     dim_bmp: HBITMAP,
     bright_dc: HDC,
@@ -165,18 +165,20 @@ impl Drop for HeldOverlay {
 
 impl OverlayState {
     fn pixel_rgb_at(&self, x: i32, y: i32) -> (u8, u8, u8) {
-        if self.w <= 0 || self.h <= 0 {
+        if self.w <= 0 || self.h <= 0 || self.bright_ptr.is_null() {
             return (0, 0, 0);
         }
         let cx = x.clamp(0, self.w - 1) as usize;
         let cy = y.clamp(0, self.h - 1) as usize;
         let off = (cy * self.w as usize + cx) * 4;
-        if off + 2 < self.rgba_pixels.len() {
-            (
-                self.rgba_pixels[off],
-                self.rgba_pixels[off + 1],
-                self.rgba_pixels[off + 2],
-            )
+        let total = (self.w as usize) * (self.h as usize) * 4;
+        if off + 2 < total {
+            unsafe {
+                let b = *self.bright_ptr.add(off);
+                let g = *self.bright_ptr.add(off + 1);
+                let r = *self.bright_ptr.add(off + 2);
+                (r, g, b)
+            }
         } else {
             (0, 0, 0)
         }
@@ -437,8 +439,8 @@ pub fn select_region_hold(cap: &ScreenCapture) -> Option<HeldOverlay> {
 }
 
 fn select_region_inner(cap: &ScreenCapture, hold_on_confirm: bool) -> Option<HeldOverlay> {
-    let w = cap.image.width as i32;
-    let h = cap.image.height as i32;
+    let w = cap.width as i32;
+    let h = cap.height as i32;
     let px_count = (w as usize) * (h as usize);
     let settings = AppSettings::load();
 
@@ -461,21 +463,17 @@ fn select_region_inner(cap: &ScreenCapture, hold_on_confirm: bool) -> Option<Hel
         let dim_slice = std::slice::from_raw_parts_mut(dim_ptr, px_count * 4);
         let bright_slice = std::slice::from_raw_parts_mut(bright_ptr, px_count * 4);
 
-        for (s, (b, d)) in cap.image.data.as_chunks::<4>().0.iter().zip(
-            bright_slice
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(dim_slice.as_chunks_mut::<4>().0.iter_mut()),
-        ) {
-            b[0] = s[2];
-            b[1] = s[1];
-            b[2] = s[0];
-            b[3] = 255;
-
-            d[0] = (s[2] as u16 * 116 / 255) as u8;
-            d[1] = (s[1] as u16 * 116 / 255) as u8;
-            d[2] = (s[0] as u16 * 116 / 255) as u8;
+        bright_slice.copy_from_slice(&cap.bgra);
+        for (s, d) in cap
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dim_slice.as_chunks_mut::<4>().0.iter_mut())
+        {
+            d[0] = ((s[0] as u16 * 116) >> 8) as u8;
+            d[1] = ((s[1] as u16 * 116) >> 8) as u8;
+            d[2] = ((s[2] as u16 * 116) >> 8) as u8;
             d[3] = 255;
         }
 
@@ -491,7 +489,7 @@ fn select_region_inner(cap: &ScreenCapture, hold_on_confirm: bool) -> Option<Hel
             lang: settings.language,
             windows,
             hover_win: None,
-            rgba_pixels: cap.image.data.clone(),
+            bright_ptr: bright_ptr as *const u8,
             dim_dc,
             dim_bmp,
             bright_dc,
@@ -660,6 +658,13 @@ unsafe extern "system" fn overlay_wndproc(
                     if !st.dragging {
                         st.update_hover_window();
                     }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                if lparam as HWND != hwnd && st.dragging {
+                    st.dragging = false;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 0

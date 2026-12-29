@@ -32,6 +32,7 @@ pub struct AppSettings {
     /// Note text size in percent of the automatic size
     pub text_scale: u32,
     pub last_tool: ToolKind,
+    pub last_color_idx: usize,
     pub default_frame: BackdropPreset,
     pub frame_enabled: bool,
     pub corner_radius: f32,
@@ -62,6 +63,7 @@ impl Default for AppSettings {
             cloud_note: true,
             text_scale: 100,
             last_tool: ToolKind::Arrow,
+            last_color_idx: 0,
             default_frame: BackdropPreset::Auto,
             frame_enabled: false,
             corner_radius: 16.0,
@@ -233,6 +235,11 @@ impl AppSettings {
                     }
                 }
                 "last_tool" => s.last_tool = ToolKind::from_code(val),
+                "last_color_idx" => {
+                    if let Ok(i) = val.parse::<usize>() {
+                        s.last_color_idx = i % s.palette.len();
+                    }
+                }
                 "cloud_arc" => {
                     s.cloud_arc = match val {
                         "small" => CloudArcSize::Small,
@@ -358,12 +365,13 @@ impl AppSettings {
             .collect::<Vec<_>>()
             .join(",");
         let body = format!(
-            "settings_version=2\nlanguage={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ncloud_note={}\ntext_scale={}\nlast_tool={}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\ninline_overlay={}\nhotkey_mods={}\nhotkey_vk={}\npin_hotkey_mods={}\npin_hotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
+            "settings_version=2\nlanguage={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ncloud_note={}\ntext_scale={}\nlast_tool={}\nlast_color_idx={}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\ninline_overlay={}\nhotkey_mods={}\nhotkey_vk={}\npin_hotkey_mods={}\npin_hotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
             self.language.code(),
             self.accent.code(),
             self.cloud_note,
             self.text_scale,
             self.last_tool.code(),
+            self.last_color_idx % self.palette.len(),
             self.frame_enabled,
             self.corner_radius as u32,
             self.annotation_shadow,
@@ -404,6 +412,7 @@ mod tests {
             cloud_note: false,
             text_scale: 140,
             last_tool: ToolKind::Cloud,
+            last_color_idx: 3,
             default_frame: BackdropPreset::MidnightSlate,
             frame_enabled: true,
             corner_radius: 24.0,
@@ -452,6 +461,7 @@ mod tests {
         assert_eq!(s.default_frame, BackdropPreset::MidnightSlate);
         assert_eq!(s.arrow_style, ArrowStyle::Dashed);
         assert_eq!(s.last_tool, ToolKind::Arrow);
+        assert_eq!(s.last_color_idx, 0);
         assert_eq!(s.pin_hotkey_mods, DEFAULT_PIN_HOTKEY_MODS);
         assert_eq!(s.pin_hotkey_vk, DEFAULT_PIN_HOTKEY_VK);
 

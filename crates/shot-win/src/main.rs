@@ -54,7 +54,7 @@ pub fn run_capture_flow_mode(detach_pin: bool) {
                 }
             }
         } else if let Some(region) = overlay::select_region(&cap) {
-            let cropped = cap.image.crop(region);
+            let cropped = cap.crop_rgba(region);
             if let Some(pinned_img) = editor::open_editor(cropped) {
                 if detach_pin {
                     std::thread::spawn(move || pin::open_pinned(pinned_img));

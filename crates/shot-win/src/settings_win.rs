@@ -16,10 +16,13 @@ use shot_core::{
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, InvalidateRect, ScreenToClient, UpdateWindow, ValidateRect,
+    CreateSolidBrush, DeleteObject, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient, UpdateWindow, ValidateRect,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU,
     VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
@@ -27,14 +30,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, HICON, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW, MSG, PostMessageW, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE,
-    WM_SYSKEYDOWN, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, HICON, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW, MSG, PostMessageW,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
+    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WM_APP, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
+    WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::d2d::{
@@ -48,6 +51,18 @@ use crate::shell_dialogs::{
 use crate::tray::notify_tray_settings_changed;
 
 pub const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 12;
+pub const WM_APP_HOTKEY_STATUS: u32 = WM_APP + 15;
+
+pub fn notify_settings_hotkey_status() {
+    let existing = ACTIVE_SETTINGS_HWND.load(Ordering::SeqCst) as HWND;
+    if !existing.is_null() {
+        unsafe {
+            if IsWindow(existing) != 0 {
+                let _ = PostMessageW(existing, WM_APP_HOTKEY_STATUS, 0, 0);
+            }
+        }
+    }
+}
 
 static ACTIVE_SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_EDITOR_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -146,6 +161,7 @@ struct SettingsState {
     autostart_on: bool,
     tab: Tab,
     recording_hotkey: Option<HotkeySlot>,
+    dup_warning: Option<HotkeySlot>,
     zones: Vec<HitZone>,
     hover_zone: Option<usize>,
     drag_bar_h: f32,
@@ -165,6 +181,7 @@ impl SettingsState {
             autostart_on: is_autostart_enabled(),
             tab: Tab::General,
             recording_hotkey: None,
+            dup_warning: None,
             zones: Vec::new(),
             hover_zone: None,
             drag_bar_h: 58.0,
@@ -185,6 +202,7 @@ impl SettingsState {
 
     fn notify_all(&self) {
         notify_tray_settings_changed();
+        crate::pin::notify_pins_settings_changed();
         let target = NOTIFY_EDITOR_HWND.load(Ordering::SeqCst) as HWND;
         if !target.is_null() {
             unsafe {
@@ -807,22 +825,32 @@ impl SettingsState {
                     SettingAction::ToggleUsePrtSc,
                 );
 
+                let (cap_busy, pin_busy) = crate::tray::hotkey_busy_flags();
+
                 let rec_cap = self.recording_hotkey == Some(HotkeySlot::Capture);
                 let key_label = if rec_cap {
                     tr.key_recording.to_string()
                 } else {
                     format_hotkey(self.settings.hotkey_mods, self.settings.hotkey_vk)
                 };
+                let (cap_sub, cap_warn) = if self.dup_warning == Some(HotkeySlot::Capture) {
+                    (tr.key_conflict_dup, true)
+                } else if cap_busy {
+                    (tr.key_conflict_busy, true)
+                } else {
+                    (tr.sub_custom_key, false)
+                };
                 y = self.draw_hotkey_recorder_row(
                     rx,
                     y,
                     cw_in,
                     tr.row_custom_key,
-                    tr.sub_custom_key,
+                    cap_sub,
                     &key_label,
                     tr.btn_reset,
                     HotkeySlot::Capture,
                     rec_cap,
+                    cap_warn,
                 );
 
                 let rec_pin = self.recording_hotkey == Some(HotkeySlot::Pin);
@@ -831,16 +859,24 @@ impl SettingsState {
                 } else {
                     format_hotkey(self.settings.pin_hotkey_mods, self.settings.pin_hotkey_vk)
                 };
+                let (pin_sub, pin_warn) = if self.dup_warning == Some(HotkeySlot::Pin) {
+                    (tr.key_conflict_dup, true)
+                } else if pin_busy {
+                    (tr.key_conflict_busy, true)
+                } else {
+                    (tr.sub_pin_key, false)
+                };
                 y = self.draw_hotkey_recorder_row(
                     rx,
                     y,
                     cw_in,
                     tr.row_pin_key,
-                    tr.sub_pin_key,
+                    pin_sub,
                     &pin_label,
                     tr.btn_reset,
                     HotkeySlot::Pin,
                     rec_pin,
+                    pin_warn,
                 );
 
                 y += 10.0 * s;
@@ -950,7 +986,9 @@ impl SettingsState {
             Tab::Appearance => {
                 26.0 * s + 56.0 * s + 66.0 * s + 10.0 * s + 26.0 * s + 66.0 * s + 2.0 * 56.0 * s
             }
-            Tab::Shortcuts => 26.0 * s + 56.0 * s + 66.0 * s + 10.0 * s + 26.0 * s + 3.0 * 56.0 * s,
+            Tab::Shortcuts => {
+                26.0 * s + 56.0 * s + 2.0 * 66.0 * s + 10.0 * s + 26.0 * s + 3.0 * 56.0 * s
+            }
             Tab::About => 98.0 * s + 14.0 * s + 2.0 * 56.0 * s,
         }
     }
@@ -981,6 +1019,20 @@ impl SettingsState {
         sub: &str,
         right_w: f32,
     ) -> f32 {
+        self.draw_row_shell_sub_color(x, y, w, title, sub, right_w, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row_shell_sub_color(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        title: &str,
+        sub: &str,
+        right_w: f32,
+        warn: bool,
+    ) -> f32 {
         let s = self.scale;
         let has_sub = !sub.is_empty();
         let card_h = if has_sub { 60.0 * s } else { 50.0 * s };
@@ -1006,6 +1058,11 @@ impl SettingsState {
                 TextAlign::Left,
                 D2dColor::rgba(246, 246, 248, 0.96),
             );
+            let sub_col = if warn {
+                D2dColor::rgba(255, 168, 92, 0.96)
+            } else {
+                D2dColor::rgba(255, 255, 255, 0.44)
+            };
             self.d2d.draw_text(
                 sub,
                 x + pad,
@@ -1015,7 +1072,7 @@ impl SettingsState {
                 11.8 * s,
                 400,
                 TextAlign::Left,
-                D2dColor::rgba(255, 255, 255, 0.44),
+                sub_col,
             );
         } else {
             self.d2d.draw_text(
@@ -1405,6 +1462,7 @@ impl SettingsState {
         reset_label: &str,
         slot: HotkeySlot,
         is_recording: bool,
+        is_warn: bool,
     ) -> f32 {
         let s = self.scale;
         let pad = 16.0 * s;
@@ -1413,7 +1471,8 @@ impl SettingsState {
         let rst_w = 78.0 * s;
         let gap = 8.0 * s;
         let bh = 32.0 * s;
-        let card_h = self.draw_row_shell(x, y, w, title, sub, rec_w + gap + rst_w);
+        let card_h =
+            self.draw_row_shell_sub_color(x, y, w, title, sub, rec_w + gap + rst_w, is_warn);
         let by = y + (card_h - bh) * 0.5;
 
         let rst_x = x + w - pad - rst_w;
@@ -1447,6 +1506,16 @@ impl SettingsState {
                 10.0 * s,
                 D2dColor::from_shot(accent, 0.92),
                 1.3,
+            );
+        } else if is_warn {
+            self.d2d.stroke_rounded_rect(
+                rec_x + 0.6,
+                by + 0.6,
+                rec_w - 1.2,
+                bh - 1.2,
+                10.0 * s,
+                D2dColor::rgba(255, 168, 92, 0.78),
+                1.2,
             );
         }
         self.d2d.draw_text(
@@ -1683,9 +1752,48 @@ pub fn is_settings_open() -> bool {
 const WIN_H: f32 = 622.0;
 
 /// Display scale, reduced when a short screen (1080p at 175%) could not hold the whole window.
-fn settings_scale(dpi: u32) -> f32 {
-    let room = unsafe { GetSystemMetrics(SM_CYSCREEN) } - 80;
+fn settings_scale(dpi: u32, mon_h: i32) -> f32 {
+    let room = (mon_h - 80).max(400);
     (dpi as f32 / 96.0).min(room as f32 / WIN_H).clamp(1.0, 3.0)
+}
+
+fn monitor_work_rect_and_dpi(pt: POINT) -> (RECT, u32) {
+    unsafe {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN).max(800),
+            bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+        };
+        let mut dpi = GetDpiForSystem();
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                rect = mi.rcWork;
+            }
+            let (mut dx, mut dy) = (dpi, dpi);
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 {
+                dpi = dx;
+            }
+        }
+        (rect, dpi)
+    }
+}
+
+fn monitor_work_height_for_hwnd(hwnd: HWND) -> i32 {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                return (mi.rcWork.bottom - mi.rcWork.top).max(600);
+            }
+        }
+        GetSystemMetrics(SM_CYSCREEN).max(600)
+    }
 }
 
 pub fn open_settings_window(notify_hwnd: Option<isize>) {
@@ -1743,13 +1851,16 @@ fn run_settings_window_thread() {
         };
         RegisterClassW(&wc);
 
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        let sys_scale = settings_scale(GetDpiForSystem());
+        let mut cur: POINT = std::mem::zeroed();
+        GetCursorPos(&mut cur);
+        let (work, mon_dpi) = monitor_work_rect_and_dpi(cur);
+        let sw = (work.right - work.left).max(800);
+        let sh = (work.bottom - work.top).max(600);
+        let sys_scale = settings_scale(mon_dpi, sh);
         let win_w = ((780.0 * sys_scale).round() as i32).min(sw - 60);
         let win_h = ((WIN_H * sys_scale).round() as i32).min(sh - 80);
-        let wx = (sw - win_w) / 2;
-        let wy = (sh - win_h) / 2;
+        let wx = work.left + (sw - win_w) / 2;
+        let wy = work.top + (sh - win_h) / 2;
 
         let ex_style = if SETTINGS_TOPMOST.load(Ordering::SeqCst) {
             WS_EX_TOPMOST
@@ -1783,7 +1894,7 @@ fn run_settings_window_thread() {
         set_window_cloaked(hwnd, true);
         enable_win11_glass_backdrop(hwnd);
         let dpi = GetDpiForWindow(hwnd);
-        state.scale = settings_scale(dpi);
+        state.scale = settings_scale(dpi, sh);
         state.render(hwnd, win_w, win_h);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
@@ -1875,6 +1986,10 @@ unsafe extern "system" fn settings_wndproc(
                 }
                 0
             }
+            WM_APP_HOTKEY_STATUS => {
+                st.request_repaint(hwnd);
+                0
+            }
             WM_SIZE => {
                 st.request_repaint(hwnd);
                 0
@@ -1893,6 +2008,19 @@ unsafe extern "system" fn settings_wndproc(
                     let mods = current_hotkey_mods();
                     let is_fn_key = (0x70..=0x7B).contains(&vk);
                     if mods != 0 || is_fn_key {
+                        let (other_mods, other_vk) = match slot {
+                            HotkeySlot::Capture => {
+                                (st.settings.pin_hotkey_mods, st.settings.pin_hotkey_vk)
+                            }
+                            HotkeySlot::Pin => (st.settings.hotkey_mods, st.settings.hotkey_vk),
+                        };
+                        if other_vk != 0 && other_mods == mods && other_vk == vk {
+                            st.dup_warning = Some(slot);
+                            st.recording_hotkey = None;
+                            st.request_repaint(hwnd);
+                            return 0;
+                        }
+                        st.dup_warning = None;
                         match slot {
                             HotkeySlot::Capture => {
                                 st.settings.hotkey_mods = mods;
@@ -1943,6 +2071,7 @@ unsafe extern "system" fn settings_wndproc(
                                 st.tab = tab;
                                 st.scroll_y = 0.0;
                                 st.hover_zone = None;
+                                st.dup_warning = None;
                                 st.request_repaint(hwnd);
                             }
                             return 0;
@@ -1971,6 +2100,7 @@ unsafe extern "system" fn settings_wndproc(
                             return 0;
                         }
                         SettingAction::RecordHotkey(slot) => {
+                            st.dup_warning = None;
                             st.recording_hotkey = if st.recording_hotkey == Some(slot) {
                                 None
                             } else {
@@ -1980,10 +2110,28 @@ unsafe extern "system" fn settings_wndproc(
                             return 0;
                         }
                         SettingAction::ResetHotkey(HotkeySlot::Capture) => {
+                            if st.settings.pin_hotkey_vk != 0
+                                && st.settings.pin_hotkey_mods == DEFAULT_HOTKEY_MODS
+                                && st.settings.pin_hotkey_vk == DEFAULT_HOTKEY_VK
+                            {
+                                st.dup_warning = Some(HotkeySlot::Capture);
+                                st.request_repaint(hwnd);
+                                return 0;
+                            }
+                            st.dup_warning = None;
                             st.settings.hotkey_mods = DEFAULT_HOTKEY_MODS;
                             st.settings.hotkey_vk = DEFAULT_HOTKEY_VK;
                         }
                         SettingAction::ResetHotkey(HotkeySlot::Pin) => {
+                            if st.settings.hotkey_vk != 0
+                                && st.settings.hotkey_mods == DEFAULT_PIN_HOTKEY_MODS
+                                && st.settings.hotkey_vk == DEFAULT_PIN_HOTKEY_VK
+                            {
+                                st.dup_warning = Some(HotkeySlot::Pin);
+                                st.request_repaint(hwnd);
+                                return 0;
+                            }
+                            st.dup_warning = None;
                             st.settings.pin_hotkey_mods = DEFAULT_PIN_HOTKEY_MODS;
                             st.settings.pin_hotkey_vk = DEFAULT_PIN_HOTKEY_VK;
                         }
@@ -2000,8 +2148,11 @@ unsafe extern "system" fn settings_wndproc(
                         SettingAction::SetAccent(a) => st.settings.accent = a,
                         SettingAction::PickPaletteColor(i) => {
                             if i < st.settings.palette.len()
-                                && let Some(picked) =
-                                    pick_custom_color(hwnd, st.settings.palette[i])
+                                && let Some(picked) = pick_custom_color(
+                                    hwnd,
+                                    st.settings.palette[i],
+                                    &st.settings.palette,
+                                )
                             {
                                 st.settings.palette[i] = picked;
                                 st.settings.save();
@@ -2068,7 +2219,7 @@ unsafe extern "system" fn settings_wndproc(
                 let cw = (rc.right - rc.left).max(1);
                 let ch = (rc.bottom - rc.top).max(1);
                 let dpi = GetDpiForWindow(hwnd);
-                st.scale = settings_scale(dpi);
+                st.scale = settings_scale(dpi, monitor_work_height_for_hwnd(hwnd));
                 st.render(hwnd, cw, ch);
                 ValidateRect(hwnd, std::ptr::null());
                 0

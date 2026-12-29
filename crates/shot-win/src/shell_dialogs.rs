@@ -26,10 +26,10 @@ use windows_sys::Win32::UI::Shell::{
 
 use crate::icon::wide;
 
-/// Open native Windows 16.7M color picker (`ChooseColorW`) pre-seeded with Dahodo Shot's palette.
-pub fn pick_custom_color(owner: HWND, initial: Rgba) -> Option<Rgba> {
+/// Open native Windows 16.7M color picker (`ChooseColorW`) pre-seeded with the active palette.
+pub fn pick_custom_color(owner: HWND, initial: Rgba, palette: &[Rgba; 7]) -> Option<Rgba> {
     let mut custom = [0x0024_2830u32; 16];
-    for (i, c) in Rgba::PALETTE.iter().enumerate() {
+    for (i, c) in palette.iter().enumerate() {
         custom[i] = (c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16);
     }
     let init_ref = (initial.r as u32) | ((initial.g as u32) << 8) | ((initial.b as u32) << 16);

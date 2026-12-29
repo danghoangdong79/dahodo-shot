@@ -30,7 +30,7 @@ A native Windows screenshot tool in one small file, under 2 MB. Everything runs 
 
 1. **`PrtSc`** to capture a window or drag a region. You edit right where you captured, or in a window if you prefer.
 2. **`Shift+X`** to find and mask phone numbers, emails and keys. For [prices](#hide-prices), press `X` and click one.
-3. Mark it up: [revision clouds with notes](#clouds-and-notes), arrows you can bend, step numbers, highlighter, crop. The app remembers the last tool you picked.
+3. Mark it up: [revision clouds with notes](#clouds-and-notes), arrows you can bend, step numbers, highlighter, crop. The app remembers the last tool and colour you picked.
 4. **`Enter`** copies and closes. No file is left on your desktop unless you ask for one.
 
 <div align="center">

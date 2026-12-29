@@ -3,6 +3,7 @@
 use std::mem::size_of;
 
 use shot_core::ImageBuf;
+use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -13,6 +14,21 @@ use windows_sys::Win32::System::Memory::{
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_DIBV5: u32 = 17;
+
+/// Retry opening the clipboard briefly because browsers, chat apps, and Win+V often hold it
+/// for 5–30 ms right after a copy completes.
+unsafe fn open_clipboard_with_retry() -> bool {
+    for attempt in 0..5 {
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            return true;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    false
+}
 
 pub fn copy_image_to_clipboard(img: &ImageBuf) -> Result<(), String> {
     let w = img.width as usize;
@@ -40,7 +56,7 @@ pub fn copy_image_to_clipboard(img: &ImageBuf) -> Result<(), String> {
     };
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             return Err("OpenClipboard failed".into());
         }
         EmptyClipboard();
@@ -52,6 +68,7 @@ pub fn copy_image_to_clipboard(img: &ImageBuf) -> Result<(), String> {
         }
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             CloseClipboard();
             return Err("GlobalLock failed".into());
         }
@@ -75,10 +92,12 @@ pub fn copy_image_to_clipboard(img: &ImageBuf) -> Result<(), String> {
 
         GlobalUnlock(hmem);
         let res = SetClipboardData(CF_DIB, hmem);
-        CloseClipboard();
         if res.is_null() {
+            let _ = GlobalFree(hmem);
+            CloseClipboard();
             return Err("SetClipboardData(CF_DIB) failed".into());
         }
+        CloseClipboard();
     }
     Ok(())
 }
@@ -89,7 +108,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     let bytes = wide.len() * 2;
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             return Err("OpenClipboard failed".into());
         }
         EmptyClipboard();
@@ -100,16 +119,19 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         }
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             CloseClipboard();
             return Err("GlobalLock failed".into());
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         GlobalUnlock(hmem);
         let res = SetClipboardData(CF_UNICODETEXT, hmem);
-        CloseClipboard();
         if res.is_null() {
+            let _ = GlobalFree(hmem);
+            CloseClipboard();
             return Err("SetClipboardData(CF_UNICODETEXT) failed".into());
         }
+        CloseClipboard();
     }
     Ok(())
 }
@@ -117,7 +139,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
 /// Read UTF-16 clipboard text for pasting straight into an active Text Note (Ctrl+V).
 pub fn read_text_from_clipboard() -> Option<String> {
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             return None;
         }
         let hmem = GetClipboardData(CF_UNICODETEXT);
@@ -257,26 +279,30 @@ pub(crate) fn decode_dib_to_image(bytes: &[u8]) -> Option<ImageBuf> {
     Some(ImageBuf::from_rgba(width as u32, height as u32, rgba))
 }
 
-/// Read an image from the Windows clipboard (`CF_DIB`) for Pin Clipboard.
+/// Read an image from the Windows clipboard (`CF_DIBV5` first, fallback `CF_DIB`) for Pin Clipboard.
 pub fn read_image_from_clipboard() -> Option<ImageBuf> {
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             return None;
         }
-        let hmem = GetClipboardData(CF_DIB);
-        if hmem.is_null() {
-            CloseClipboard();
-            return None;
+        let mut decoded = None;
+        for fmt in [CF_DIBV5, CF_DIB] {
+            let hmem = GetClipboardData(fmt);
+            if hmem.is_null() {
+                continue;
+            }
+            let size = GlobalSize(hmem);
+            let ptr = GlobalLock(hmem) as *const u8;
+            if ptr.is_null() || size == 0 {
+                continue;
+            }
+            let slice = std::slice::from_raw_parts(ptr, size);
+            decoded = decode_dib_to_image(slice);
+            GlobalUnlock(hmem);
+            if decoded.is_some() {
+                break;
+            }
         }
-        let size = GlobalSize(hmem);
-        let ptr = GlobalLock(hmem) as *const u8;
-        if ptr.is_null() || size == 0 {
-            CloseClipboard();
-            return None;
-        }
-        let slice = std::slice::from_raw_parts(ptr, size);
-        let decoded = decode_dib_to_image(slice);
-        GlobalUnlock(hmem);
         CloseClipboard();
         decoded
     }

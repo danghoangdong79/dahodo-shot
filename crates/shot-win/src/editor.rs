@@ -27,17 +27,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
     IDC_SIZEWE, IsWindow, IsZoomed, LoadCursorW, MSG, PostMessageW, RegisterClassW, SC_MAXIMIZE,
     SC_MINIMIZE, SC_RESTORE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SendMessageW, SetCursor,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP,
-    WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
+    WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSCOMMAND,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_THICKFRAME,
 };
 
 use crate::capture::ScreenCapture;
@@ -139,7 +140,25 @@ struct TypingState {
     link: u32,
     /// Opened by itself after a cloud: stays out of the way until something is typed
     offered: bool,
+    high_surrogate: Option<u16>,
     original_ann: Option<(usize, Annotation)>,
+}
+
+/// Delete one word backwards (`Ctrl+Backspace`) without swallowing an earlier newline boundary.
+fn pop_last_word(s: &mut String) {
+    if s.ends_with('\n') {
+        s.pop();
+        return;
+    }
+    while s.ends_with([' ', '\t']) {
+        s.pop();
+    }
+    while let Some(ch) = s.chars().last() {
+        if ch.is_whitespace() {
+            break;
+        }
+        s.pop();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +185,8 @@ impl RegionHandle {
 }
 
 struct InlineContext {
-    full_image: ImageBuf,
+    full_w: u32,
+    full_h: u32,
     full_bgra: Vec<u8>,
     origin_x: i32,
     origin_y: i32,
@@ -282,6 +302,7 @@ impl EditorState {
         doc.annotation_shadow = settings.annotation_shadow;
 
         let tool = settings.last_tool;
+        let color_idx = settings.last_color_idx % settings.palette.len();
 
         let mut st = Self {
             d2d,
@@ -289,7 +310,7 @@ impl EditorState {
             doc,
             inline: None,
             tool,
-            color_idx: 0,
+            color_idx,
             selected_idx: None,
             active_handle: None,
             moving_selected: false,
@@ -370,17 +391,18 @@ impl EditorState {
     }
 
     fn new_inline(cap: ScreenCapture, region: RectI) -> Result<Self, String> {
-        let cropped = cap.image.crop(region);
+        let cropped = cap.crop_rgba(region);
         let center = POINT {
             x: cap.origin_x + region.x + region.w / 2,
             y: cap.origin_y + region.y + region.h / 2,
         };
         let mon_scale = monitor_scale(center);
         let mut st = Self::new_with_opts(cropped, mon_scale, true)?;
-        let full_w = cap.image.width as f32;
-        let full_h = cap.image.height as f32;
+        let full_w = cap.width as f32;
+        let full_h = cap.height as f32;
         st.inline = Some(InlineContext {
-            full_image: cap.image,
+            full_w: cap.width,
+            full_h: cap.height,
             full_bgra: cap.bgra,
             origin_x: cap.origin_x,
             origin_y: cap.origin_y,
@@ -522,7 +544,8 @@ impl EditorState {
         }
         let dx = (new_r.x - old_r.x) as f32;
         let dy = (new_r.y - old_r.y) as f32;
-        let cropped = inl.full_image.crop(new_r);
+        let cropped =
+            crate::capture::crop_bgra_to_rgba(&inl.full_bgra, inl.full_w, inl.full_h, new_r);
         inl.region = new_r;
         self.doc.rebase(cropped, -dx, -dy);
         self.backdrop_cache = None;
@@ -641,6 +664,7 @@ impl EditorState {
             style: self.settings.text_style,
             link,
             offered,
+            high_surrogate: None,
             original_ann: None,
         });
         true
@@ -848,6 +872,7 @@ impl EditorState {
                 style,
                 link,
                 offered: false,
+                high_surrogate: None,
                 original_ann: Some((idx, old_ann)),
             });
             self.selected_idx = None;
@@ -1294,8 +1319,8 @@ impl EditorState {
         let Some(ref inl) = self.inline else {
             return (0.0, 0.0, 1920.0, 1080.0);
         };
-        let fw = inl.full_image.width as f32;
-        let fh = inl.full_image.height as f32;
+        let fw = inl.full_w as f32;
+        let fh = inl.full_h as f32;
         let pt = POINT {
             x: inl.origin_x + r.x + r.w / 2,
             y: inl.origin_y + r.y + r.h / 2,
@@ -1333,11 +1358,8 @@ impl EditorState {
         if !self.d2d.has_backdrop()
             && let Some(ref inl) = self.inline
         {
-            self.d2d.upload_backdrop_bgra(
-                inl.full_image.width,
-                inl.full_image.height,
-                &inl.full_bgra,
-            );
+            self.d2d
+                .upload_backdrop_bgra(inl.full_w, inl.full_h, &inl.full_bgra);
         }
         let has_overlay_canvas = !self.doc.annotations.is_empty() || self.doc.beautify.enabled;
         if has_overlay_canvas && (self.cached_final.is_none() || self.bitmap_dirty) {
@@ -3916,8 +3938,8 @@ pub fn open_inline_overlay(
     let t0 = std::time::Instant::now();
     let origin_x = cap.origin_x;
     let origin_y = cap.origin_y;
-    let w = cap.image.width as i32;
-    let h = cap.image.height as i32;
+    let w = cap.width as i32;
+    let h = cap.height as i32;
     let Ok(mut state) = EditorState::new_inline(cap, held.region).map(Box::new) else {
         drop(held);
         return None;
@@ -4029,12 +4051,28 @@ pub fn open_editor(image: ImageBuf) -> Option<ImageBuf> {
         };
         RegisterClassW(&wc);
 
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        let win_w = ((sw as f32 * 0.72) as i32).clamp(1040, 2600);
-        let win_h = ((sh as f32 * 0.78) as i32).clamp(660, 1850);
-        let wx = (sw - win_w) / 2;
-        let wy = (sh - win_h) / 2;
+        let mut cur: POINT = std::mem::zeroed();
+        GetCursorPos(&mut cur);
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN).max(800),
+            bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+        };
+        let hmon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                work = mi.rcWork;
+            }
+        }
+        let sw = (work.right - work.left).max(800);
+        let sh = (work.bottom - work.top).max(600);
+        let win_w = ((sw as f32 * 0.72) as i32).clamp(1040, 2600).min(sw);
+        let win_h = ((sh as f32 * 0.78) as i32).clamp(660, 1850).min(sh);
+        let wx = work.left + (sw - win_w) / 2;
+        let wy = work.top + (sh - win_h) / 2;
 
         let ptr = &mut *state as *mut EditorState;
         let hwnd = CreateWindowExW(
@@ -4202,6 +4240,7 @@ unsafe extern "system" fn editor_wndproc(
                     } else if let Some(h) = st.hover_handle {
                         match h {
                             HandleKind::RectTL | HandleKind::RectBR => IDC_SIZENWSE,
+                            HandleKind::RectTR | HandleKind::RectBL => IDC_SIZENESW,
                             _ => IDC_SIZEALL,
                         }
                     } else if st.moving_selected || (!st.crop_mode && st.hover_on_note) {
@@ -4235,7 +4274,10 @@ unsafe extern "system" fn editor_wndproc(
                 match *res {
                     Ok(txt) if !txt.is_empty() => {
                         let _ = copy_text_to_clipboard(&txt);
-                        st.set_status(hwnd, format!("OCR: {} chars", txt.chars().count()));
+                        let msg = tr
+                            .status_ocr_done
+                            .replace("{n}", &txt.chars().count().to_string());
+                        st.set_status(hwnd, msg);
                     }
                     Ok(_) => st.set_status(hwnd, tr.status_ocr_empty),
                     Err(_) => st.set_status(hwnd, tr.status_ocr_unavailable),
@@ -4260,21 +4302,63 @@ unsafe extern "system" fn editor_wndproc(
                 }
                 0
             }
+            WM_CAPTURECHANGED => {
+                if lparam as HWND != hwnd {
+                    let mut changed = false;
+                    if let Some(ref mut inl) = st.inline
+                        && (inl.resizing_edge.is_some() || inl.preview_region.is_some())
+                    {
+                        inl.resizing_edge = None;
+                        inl.preview_region = None;
+                        changed = true;
+                    }
+                    if st.active_handle.is_some() || st.moving_selected || st.drawing {
+                        st.active_handle = None;
+                        st.moving_selected = false;
+                        st.drawing = false;
+                        st.edit_snapshot_taken = false;
+                        st.pen_points.clear();
+                        changed = true;
+                    }
+                    if changed {
+                        st.request_repaint(hwnd);
+                    }
+                }
+                0
+            }
             WM_CHAR => {
                 if let Some(ref mut ts) = st.typing {
                     let code = wparam as u32;
                     if code == 8 {
+                        ts.high_surrogate = None;
                         ts.text.pop();
                         st.request_repaint(hwnd);
+                    } else if code == 127 {
+                        ts.high_surrogate = None;
+                        pop_last_word(&mut ts.text);
+                        st.request_repaint(hwnd);
                     } else if code == 22 {
+                        ts.high_surrogate = None;
                         if let Some(clip) = read_text_from_clipboard() {
                             ts.text.push_str(&clip);
                             ts.offered = false;
                             st.request_repaint(hwnd);
                         }
+                    } else if (0xD800..=0xDBFF).contains(&code) {
+                        ts.high_surrogate = Some(code as u16);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        if let Some(hi) = ts.high_surrogate.take() {
+                            let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (code - 0xDC00));
+                            if let Some(ch) = char::from_u32(cp) {
+                                ts.text.push(ch);
+                                ts.offered = false;
+                                st.request_repaint(hwnd);
+                            }
+                        }
                     } else if code >= 32
                         && let Some(ch) = char::from_u32(code)
                     {
+                        ts.high_surrogate = None;
                         ts.text.push(ch);
                         // From here on it is a normal note: holding Backspace must not reach the cloud.
                         ts.offered = false;
@@ -4437,8 +4521,8 @@ unsafe extern "system" fn editor_wndproc(
                         edge,
                         dx,
                         dy,
-                        inl.full_image.width as i32,
-                        inl.full_image.height as i32,
+                        inl.full_w as i32,
+                        inl.full_h as i32,
                     ));
                     st.request_repaint(hwnd);
                     return 0;
@@ -4731,12 +4815,7 @@ unsafe extern "system" fn editor_wndproc(
                             }
                         }
                         BtnAction::Color(i) => {
-                            st.color_idx = i;
-                            let col = st.current_color();
-                            if st.selected_idx.is_some() {
-                                st.recolor_selected(hwnd, col);
-                            }
-                            st.request_repaint(hwnd);
+                            select_color(st, hwnd, i);
                         }
                         BtnAction::Undo => {
                             if st.doc.undo() {
@@ -4882,6 +4961,7 @@ unsafe extern "system" fn editor_wndproc(
                             style: st.settings.text_style,
                             link: 0,
                             offered: false,
+                            high_surrogate: None,
                             original_ann: None,
                         });
                         st.request_repaint(hwnd);
@@ -4914,12 +4994,16 @@ unsafe extern "system" fn editor_wndproc(
                         BtnAction::Save => st.do_save_as(hwnd),
                         BtnAction::Color(i) => {
                             if i < st.settings.palette.len()
-                                && let Some(picked) =
-                                    pick_custom_color(hwnd, st.settings.palette[i])
+                                && let Some(picked) = pick_custom_color(
+                                    hwnd,
+                                    st.settings.palette[i],
+                                    &st.settings.palette,
+                                )
                             {
                                 st.settings.palette[i] = picked;
-                                st.settings.save();
                                 st.color_idx = i;
+                                st.settings.last_color_idx = i;
+                                st.settings.save();
                                 if st.selected_idx.is_some() {
                                     st.recolor_selected(hwnd, picked);
                                 }
@@ -4947,6 +5031,10 @@ unsafe extern "system" fn editor_wndproc(
                                 _ => PopupKind::Cloud,
                             };
                             st.tool = t;
+                            if st.settings.last_tool != t {
+                                st.settings.last_tool = t;
+                                st.settings.save();
+                            }
                             st.crop_mode = false;
                             st.popup = Some(PopupState {
                                 kind,
@@ -5004,26 +5092,25 @@ unsafe extern "system" fn editor_wndproc(
                     .as_ref()
                     .is_some_and(|i| i.resizing_edge.is_some())
                 {
-                    ReleaseCapture();
                     st.commit_inline_resize(hwnd);
+                    ReleaseCapture();
                     return 0;
                 }
                 if st.active_handle.is_some() {
-                    ReleaseCapture();
                     st.active_handle = None;
                     st.edit_snapshot_taken = false;
+                    ReleaseCapture();
                     st.request_repaint(hwnd);
                     return 0;
                 }
                 if st.moving_selected {
-                    ReleaseCapture();
                     st.moving_selected = false;
                     st.edit_snapshot_taken = false;
+                    ReleaseCapture();
                     st.request_repaint(hwnd);
                     return 0;
                 }
                 if st.drawing {
-                    ReleaseCapture();
                     let mx = (lparam & 0xFFFF) as i16 as f32;
                     let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                     let shift = is_shift_down();
@@ -5046,6 +5133,7 @@ unsafe extern "system" fn editor_wndproc(
                             st.drag_cur.y as i32,
                         );
                         st.drawing = false;
+                        ReleaseCapture();
                         if r.w >= 16 && r.h >= 16 && st.doc.crop(r) {
                             st.backdrop_cache = None;
                             st.selected_idx = None;
@@ -5103,14 +5191,17 @@ unsafe extern "system" fn editor_wndproc(
                     } else {
                         None
                     };
+                    // Clear drawing state before ReleaseCapture because Windows dispatches
+                    // WM_CAPTURECHANGED synchronously inside ReleaseCapture().
+                    st.drawing = false;
+                    st.pen_smoothed = false;
+                    st.pen_points.clear();
+                    ReleaseCapture();
                     // A click with the mosaic tool points at a column of figures.
                     if st.tool == ToolKind::Blur && committed.is_none() {
                         let at = (st.drag_start.x as i32, st.drag_start.y as i32);
                         st.start_redact(hwnd, Some(at));
                     }
-                    st.drawing = false;
-                    st.pen_smoothed = false;
-                    st.pen_points.clear();
                     if let Some(ann) = committed {
                         st.doc.push(ann);
                         // Immediately select newly drawn Arrow/Frame/Highlight so its handles appear!
@@ -5159,6 +5250,20 @@ fn select_tool(st: &mut EditorState, hwnd: HWND, tool: ToolKind) {
     st.popup = None;
     st.hover_popup_btn = None;
     st.status_msg = None;
+    st.request_repaint(hwnd);
+}
+
+fn select_color(st: &mut EditorState, hwnd: HWND, idx: usize) {
+    let i = idx % st.settings.palette.len();
+    st.color_idx = i;
+    if st.settings.last_color_idx != i {
+        st.settings.last_color_idx = i;
+        st.settings.save();
+    }
+    let col = st.current_color();
+    if st.selected_idx.is_some() {
+        st.recolor_selected(hwnd, col);
+    }
     st.request_repaint(hwnd);
 }
 
@@ -5431,5 +5536,24 @@ mod tests {
         assert!(x >= 620.0 || x + w <= 500.0 || y >= 450.0 || y + h <= 380.0);
         // One note per cloud.
         assert!(!st.begin_cloud_note(0, true));
+    }
+
+    #[test]
+    fn pop_last_word_respects_spaces_and_newlines() {
+        let mut s = String::from("hello   world");
+        pop_last_word(&mut s);
+        assert_eq!(s, "hello   ");
+        pop_last_word(&mut s);
+        assert_eq!(s, "");
+        pop_last_word(&mut s);
+        assert_eq!(s, "");
+
+        let mut ml = String::from("line one\nword");
+        pop_last_word(&mut ml);
+        assert_eq!(ml, "line one\n");
+        pop_last_word(&mut ml);
+        assert_eq!(ml, "line one");
+        pop_last_word(&mut ml);
+        assert_eq!(ml, "line ");
     }
 }

@@ -10,7 +10,8 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, InvalidateRect, UpdateWindow, ValidateRect,
+    CreateSolidBrush, DeleteObject, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, UpdateWindow, ValidateRect,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -57,6 +58,15 @@ static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static CAPTURE_HOTKEY_BUSY: AtomicBool = AtomicBool::new(false);
+static PIN_HOTKEY_BUSY: AtomicBool = AtomicBool::new(false);
+
+pub fn hotkey_busy_flags() -> (bool, bool) {
+    (
+        CAPTURE_HOTKEY_BUSY.load(Ordering::SeqCst),
+        PIN_HOTKEY_BUSY.load(Ordering::SeqCst),
+    )
+}
 
 /// Notify the running System Tray host to reload global hotkeys & tooltip live after Settings change.
 pub fn notify_tray_settings_changed() {
@@ -82,22 +92,29 @@ unsafe fn apply_hotkeys_and_tip(hwnd: HWND, update_tip: bool) {
         } else {
             false
         };
-        if settings.hotkey_vk != 0 {
-            let _ = RegisterHotKey(
+        let cap_ok = if settings.hotkey_vk != 0 {
+            RegisterHotKey(
                 hwnd,
                 HOTKEY_CUSTOM,
                 settings.hotkey_mods | MOD_NOREPEAT,
                 settings.hotkey_vk,
-            );
-        }
-        if settings.pin_hotkey_vk != 0 {
-            let _ = RegisterHotKey(
+            ) != 0
+        } else {
+            true
+        };
+        let pin_ok = if settings.pin_hotkey_vk != 0 {
+            RegisterHotKey(
                 hwnd,
                 HOTKEY_PIN_CLIP,
                 settings.pin_hotkey_mods | MOD_NOREPEAT,
                 settings.pin_hotkey_vk,
-            );
-        }
+            ) != 0
+        } else {
+            true
+        };
+        CAPTURE_HOTKEY_BUSY.store(settings.hotkey_vk != 0 && !cap_ok, Ordering::SeqCst);
+        PIN_HOTKEY_BUSY.store(settings.pin_hotkey_vk != 0 && !pin_ok, Ordering::SeqCst);
+        crate::settings_win::notify_settings_hotkey_status();
 
         if update_tip {
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -505,18 +522,34 @@ fn show_smooth_tray_menu(owner_raw: isize, cursor: POINT) {
         let sys_scale = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 3.0);
         let mw = (284.0 * sys_scale).round() as i32;
         let mh = (198.0 * sys_scale).round() as i32;
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let mut mon = RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        };
+        let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                mon = mi.rcMonitor;
+            }
+        }
         let margin = (8.0 * sys_scale).round() as i32;
 
-        // Open cleanly above cursor (or flip smoothly if near screen edge)
+        // Open cleanly above cursor (or flip smoothly if near screen edge on cursor's monitor)
         let mut wx = cursor.x;
-        if wx + mw > sw - margin {
-            wx = (cursor.x - mw).max(margin);
+        if wx + mw > mon.right - margin {
+            wx = (cursor.x - mw).max(mon.left + margin);
+        }
+        if wx < mon.left + margin {
+            wx = mon.left + margin;
         }
         let mut wy = cursor.y - mh - (6.0 * sys_scale).round() as i32;
-        if wy < margin {
-            wy = (cursor.y + (6.0 * sys_scale).round() as i32).min((sh - mh - margin).max(margin));
+        if wy < mon.top + margin {
+            wy = (cursor.y + (6.0 * sys_scale).round() as i32)
+                .min((mon.bottom - mh - margin).max(mon.top + margin));
         }
 
         let ptr = &mut *state as *mut TrayMenuState;

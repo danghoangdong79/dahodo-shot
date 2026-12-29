@@ -8,27 +8,29 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::Mutex;
 
-use shot_core::{AppSettings, ImageBuf};
+use shot_core::{AppSettings, ImageBuf, Rgba};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateSolidBrush, DIB_RGB_COLORS,
-    DeleteObject, EndPaint, FrameRect, HALFTONE, InvalidateRect, PAINTSTRUCT, SRCCOPY,
-    ScreenToClient, SetStretchBltMode, StretchDIBits, UpdateWindow,
+    DeleteObject, EndPaint, FrameRect, GetMonitorInfoW, HALFTONE, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, SRCCOPY, ScreenToClient,
+    SetStretchBltMode, StretchDIBits, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindow, LWA_ALPHA, LoadCursorW, MSG, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP,
-    WM_SIZE, WM_SIZING, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_THICKFRAME,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindow, KillTimer, LWA_ALPHA,
+    LoadCursorW, MSG, PostMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::clipboard::copy_image_to_clipboard;
@@ -49,13 +51,84 @@ const MAX_ZOOM: f32 = 2.50;
 const MIN_W: f32 = 100.0;
 const MIN_H: f32 = 64.0;
 const RESIZE_GRIP: i32 = 7;
+const WM_APP_PIN_ACCENT: u32 = WM_APP + 14;
+const COPY_FLASH_TIMER_ID: usize = 1;
+
+static OPEN_PINS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// Notify all live floating pin windows to refresh their border accent after Settings change.
+pub fn notify_pins_settings_changed() {
+    let mut pins = match OPEN_PINS.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    pins.retain(|&raw| {
+        let hwnd = raw as HWND;
+        unsafe {
+            if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                let _ = PostMessageW(hwnd, WM_APP_PIN_ACCENT, 0, 0);
+                true
+            } else {
+                false
+            }
+        }
+    });
+}
+
+fn unregister_pin_hwnd(hwnd: HWND) {
+    let raw = hwnd as isize;
+    if let Ok(mut pins) = OPEN_PINS.lock() {
+        pins.retain(|&h| h != raw);
+    }
+}
+
+fn rgb_to_colorref(c: Rgba) -> u32 {
+    ((c.b as u32) << 16) | ((c.g as u32) << 8) | (c.r as u32)
+}
+
+fn monitor_work_rect_at(pt: POINT) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                return mi.rcWork;
+            }
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN).max(800),
+            bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+        }
+    }
+}
+
+fn clamp_pin_pos(cx: i32, cy: i32, nw: i32, nh: i32, work: RECT) -> (i32, i32) {
+    let mut x = cx - nw / 2;
+    let mut y = cy - nh / 2;
+    if nw <= work.right - work.left {
+        x = x.clamp(work.left, work.right - nw);
+    } else {
+        x = work.left;
+    }
+    if nh <= work.bottom - work.top {
+        y = y.clamp(work.top, work.bottom - nh);
+    } else {
+        y = work.top;
+    }
+    (x, y)
+}
 
 struct PinState {
     image: ImageBuf,
     bgra: Vec<u8>,
     zoom: f32,
     alpha: u8,
+    accent_rgba: Rgba,
     accent_colorref: u32,
+    copy_flash: bool,
     dwm_chrome: bool,
     closed: bool,
 }
@@ -118,11 +191,13 @@ unsafe fn apply_pin_zoom(hwnd: HWND, st: &mut PinState, next_zoom: f32) {
         GetWindowRect(hwnd, &mut wr);
         let cx = (wr.left + wr.right) / 2;
         let cy = (wr.top + wr.bottom) / 2;
+        let work = monitor_work_rect_at(POINT { x: cx, y: cy });
+        let (nx, ny) = clamp_pin_pos(cx, cy, nw, nh, work);
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
-            cx - nw / 2,
-            cy - nh / 2,
+            nx,
+            ny,
             nw,
             nh,
             SWP_NOZORDER | SWP_NOACTIVATE,
@@ -137,8 +212,7 @@ pub fn open_pinned(image: ImageBuf) {
 
 pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
     let accent = AppSettings::load().accent.rgba();
-    let accent_colorref: u32 =
-        ((accent.b as u32) << 16) | ((accent.g as u32) << 8) | (accent.r as u32);
+    let accent_colorref = rgb_to_colorref(accent);
 
     let mut bgra = image.data.clone();
     for px in bgra.as_chunks_mut::<4>().0 {
@@ -146,8 +220,11 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
     }
 
     unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-        let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+        let mut cur: POINT = std::mem::zeroed();
+        GetCursorPos(&mut cur);
+        let work = monitor_work_rect_at(cur);
+        let sw = (work.right - work.left).max(800);
+        let sh = (work.bottom - work.top).max(600);
         let (init_zoom, init_w, init_h, wx, wy) = if let Some((px, py)) = screen_pos {
             let iw = (image.width as i32).max(64);
             let ih = (image.height as i32).max(48);
@@ -161,7 +238,13 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
                 .clamp(0.25, 1.0);
             let iw = ((image.width as f32 * z).round() as i32).max(120);
             let ih = ((image.height as f32 * z).round() as i32).max(80);
-            (z, iw, ih, (sw - iw) / 2, (sh - ih) / 2)
+            (
+                z,
+                iw,
+                ih,
+                work.left + (sw - iw) / 2,
+                work.top + (sh - ih) / 2,
+            )
         };
 
         let mut state = Box::new(PinState {
@@ -169,7 +252,9 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
             bgra,
             zoom: init_zoom,
             alpha: 255,
+            accent_rgba: accent,
             accent_colorref,
+            copy_flash: false,
             dwm_chrome: false,
             closed: false,
         });
@@ -211,6 +296,9 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
         if hwnd.is_null() {
             return;
         }
+        if let Ok(mut pins) = OPEN_PINS.lock() {
+            pins.push(hwnd as isize);
+        }
 
         set_window_cloaked(hwnd, true);
         state.dwm_chrome = apply_win11_pin_chrome(hwnd, accent);
@@ -225,6 +313,7 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        unregister_pin_hwnd(hwnd);
         crate::icon::forward_quit(&msg);
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
@@ -304,12 +393,43 @@ unsafe extern "system" fn pin_wndproc(
                         DestroyWindow(hwnd);
                     }
                     0x43 if ctrl => {
-                        let _ = copy_image_to_clipboard(&st.image);
+                        if copy_image_to_clipboard(&st.image).is_ok() {
+                            st.copy_flash = true;
+                            let fa = if st.alpha > 110 {
+                                st.alpha - 45
+                            } else {
+                                (st.alpha as u16 + 45).min(255) as u8
+                            };
+                            SetLayeredWindowAttributes(hwnd, 0, fa, LWA_ALPHA);
+                            let _ = apply_win11_pin_chrome(hwnd, Rgba::new(255, 255, 255, 255));
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                            SetTimer(hwnd, COPY_FLASH_TIMER_ID, 130, None);
+                        }
                     }
                     0xBB | 0x6B => apply_pin_zoom(hwnd, st, st.zoom * 1.10),
                     0xBD | 0x6D => apply_pin_zoom(hwnd, st, st.zoom * 0.91),
                     0x30 | 0x60 => apply_pin_zoom(hwnd, st, 1.0),
                     _ => {}
+                }
+                0
+            }
+            WM_APP_PIN_ACCENT => {
+                let accent = AppSettings::load().accent.rgba();
+                st.accent_rgba = accent;
+                st.accent_colorref = rgb_to_colorref(accent);
+                if !st.copy_flash {
+                    st.dwm_chrome = apply_win11_pin_chrome(hwnd, accent);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_TIMER => {
+                if wparam == COPY_FLASH_TIMER_ID {
+                    KillTimer(hwnd, COPY_FLASH_TIMER_ID);
+                    st.copy_flash = false;
+                    SetLayeredWindowAttributes(hwnd, 0, st.alpha, LWA_ALPHA);
+                    st.dwm_chrome = apply_win11_pin_chrome(hwnd, st.accent_rgba);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 0
             }
@@ -369,7 +489,12 @@ unsafe extern "system" fn pin_wndproc(
 
                 // Fallback 1px accent rim on systems where DWM border/corner styling is unavailable.
                 if !st.dwm_chrome {
-                    let rim = CreateSolidBrush(st.accent_colorref);
+                    let col = if st.copy_flash {
+                        0x00FF_FFFF
+                    } else {
+                        st.accent_colorref
+                    };
+                    let rim = CreateSolidBrush(col);
                     FrameRect(hdc, &rc, rim);
                     DeleteObject(rim);
                 }
@@ -378,6 +503,7 @@ unsafe extern "system" fn pin_wndproc(
                 0
             }
             WM_NCDESTROY => {
+                unregister_pin_hwnd(hwnd);
                 st.closed = true;
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 0
@@ -440,5 +566,30 @@ mod tests {
         constrain_pin_rect(WMSZ_BOTTOMRIGHT, &mut tiny, 800, 400);
         assert!(tiny.right - tiny.left >= 160);
         assert!(tiny.bottom - tiny.top >= 80);
+    }
+
+    #[test]
+    fn clamp_pin_pos_keeps_window_within_work_area() {
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(clamp_pin_pos(100, 50, 400, 300, primary), (0, 0));
+        assert_eq!(clamp_pin_pos(1900, 1020, 400, 300, primary), (1520, 740));
+
+        // Secondary monitor to the left with negative coordinates.
+        let left_mon = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        assert_eq!(clamp_pin_pos(-1900, 200, 400, 300, left_mon), (-1920, 50));
+        assert_eq!(clamp_pin_pos(-50, 1050, 400, 300, left_mon), (-400, 780));
+
+        // Oversized pin aligns cleanly to top-left of work area.
+        assert_eq!(clamp_pin_pos(500, 500, 2400, 1400, primary), (0, 0));
     }
 }
