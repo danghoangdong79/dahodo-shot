@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::i18n::Language;
 use crate::model::{
     AccentColor, ArrowStyle, BackdropPreset, CloudArcSize, CloudMode, Rgba, ShapeStyle, StrokeSize,
-    TextNoteStyle,
+    TextNoteStyle, ToolKind,
 };
 
 /// Default secondary global capture hotkey: `Alt + Shift + S`.
@@ -28,6 +28,7 @@ pub struct AppSettings {
     pub cloud_note: bool,
     /// Note text size in percent of the automatic size
     pub text_scale: u32,
+    pub last_tool: ToolKind,
     pub default_frame: BackdropPreset,
     pub frame_enabled: bool,
     pub corner_radius: f32,
@@ -55,6 +56,7 @@ impl Default for AppSettings {
             cloud_arc: CloudArcSize::Medium,
             cloud_note: true,
             text_scale: 100,
+            last_tool: ToolKind::Arrow,
             default_frame: BackdropPreset::Auto,
             frame_enabled: false,
             corner_radius: 16.0,
@@ -223,6 +225,7 @@ impl AppSettings {
                         s.text_scale = p.clamp(60, 300);
                     }
                 }
+                "last_tool" => s.last_tool = ToolKind::from_code(val),
                 "cloud_arc" => {
                     s.cloud_arc = match val {
                         "small" => CloudArcSize::Small,
@@ -338,11 +341,12 @@ impl AppSettings {
             .collect::<Vec<_>>()
             .join(",");
         let body = format!(
-            "settings_version=2\nlanguage={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ncloud_note={}\ntext_scale={}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\ninline_overlay={}\nhotkey_mods={}\nhotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
+            "settings_version=2\nlanguage={}\naccent_color={}\npalette={palette_csv}\nstroke_size={stroke}\narrow_style={arrow}\nshape_style={shape}\ntext_style={text}\ncloud_mode={cloud_mode}\ncloud_arc={cloud}\ncloud_note={}\ntext_scale={}\nlast_tool={}\ndefault_frame={frame}\nframe_enabled={}\ncorner_radius={}\nannotation_shadow={}\nuse_prtsc={}\ninline_overlay={}\nhotkey_mods={}\nhotkey_vk={}\nauto_save_on_copy={}\nsave_dir={}\nauto_clean_days={}\n",
             self.language.code(),
             self.accent.code(),
             self.cloud_note,
             self.text_scale,
+            self.last_tool.code(),
             self.frame_enabled,
             self.corner_radius as u32,
             self.annotation_shadow,
@@ -380,6 +384,7 @@ mod tests {
             cloud_arc: CloudArcSize::Large,
             cloud_note: false,
             text_scale: 140,
+            last_tool: ToolKind::Cloud,
             default_frame: BackdropPreset::MidnightSlate,
             frame_enabled: true,
             corner_radius: 24.0,
@@ -421,6 +426,7 @@ mod tests {
         assert_eq!(s.cloud_arc, CloudArcSize::Small);
         assert_eq!(s.default_frame, BackdropPreset::MidnightSlate);
         assert_eq!(s.arrow_style, ArrowStyle::Dashed);
+        assert_eq!(s.last_tool, ToolKind::Arrow);
 
         // Once saved by this version, picking the old look again must stick.
         let mut picked = s.clone();
@@ -431,5 +437,13 @@ mod tests {
         picked.save_to(&tmp).unwrap();
         assert_eq!(AppSettings::load_from(&tmp), picked);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn tool_kind_codes_roundtrip_all_variants() {
+        for tool in ToolKind::ALL {
+            assert_eq!(ToolKind::from_code(tool.code()), tool);
+        }
+        assert_eq!(ToolKind::from_code("unknown"), ToolKind::Arrow);
     }
 }

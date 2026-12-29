@@ -272,12 +272,14 @@ impl EditorState {
         doc.beautify.enabled = settings.frame_enabled;
         doc.annotation_shadow = settings.annotation_shadow;
 
+        let tool = settings.last_tool;
+
         let mut st = Self {
             d2d,
             settings,
             doc,
             inline: None,
-            tool: ToolKind::Arrow,
+            tool,
             color_idx: 0,
             selected_idx: None,
             active_handle: None,
@@ -5118,6 +5120,10 @@ unsafe extern "system" fn editor_wndproc(
 
 fn select_tool(st: &mut EditorState, hwnd: HWND, tool: ToolKind) {
     st.tool = tool;
+    if st.settings.last_tool != tool {
+        st.settings.last_tool = tool;
+        st.settings.save();
+    }
     st.crop_mode = false;
     st.popup = None;
     st.hover_popup_btn = None;

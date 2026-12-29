@@ -753,6 +753,32 @@ impl ToolKind {
         Self::Pen,
         Self::Blur,
     ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Arrow => "arrow",
+            Self::Rect => "rect",
+            Self::Cloud => "cloud",
+            Self::Highlight => "highlight",
+            Self::Text => "text",
+            Self::Step => "step",
+            Self::Pen => "pen",
+            Self::Blur => "blur",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rect" => Self::Rect,
+            "cloud" => Self::Cloud,
+            "highlight" => Self::Highlight,
+            "text" => Self::Text,
+            "step" => Self::Step,
+            "pen" => Self::Pen,
+            "blur" => Self::Blur,
+            _ => Self::Arrow,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
