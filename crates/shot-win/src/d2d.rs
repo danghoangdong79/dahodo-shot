@@ -143,6 +143,44 @@ pub fn enable_win11_glass_backdrop(hwnd_raw: *mut c_void) {
     }
 }
 
+/// Apply crisp Windows 11 slightly rounded corners (`DWMWCP_ROUNDSMALL`) and a thin border
+/// matching the user's selected `accent_color` to a pinned screenshot window.
+/// Returns `true` when DWM handles the rounded corner & border chrome (Windows 11).
+pub fn apply_win11_pin_chrome(hwnd_raw: *mut c_void, accent: Rgba) -> bool {
+    let hwnd = HWND(hwnd_raw);
+    unsafe {
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        // DWMWCP_ROUNDSMALL = 3 (modern subtle 4px rounded corners without clipping content)
+        let round_small: u32 = 3;
+        let corner_ok = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &round_small as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok();
+
+        let colorref: u32 =
+            ((accent.b as u32) << 16) | ((accent.g as u32) << 8) | (accent.r as u32);
+        let border_ok = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &colorref as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok();
+
+        corner_ok && border_ok
+    }
+}
+
 pub struct D2dRenderer {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,

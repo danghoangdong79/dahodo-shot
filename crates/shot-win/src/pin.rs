@@ -1,41 +1,134 @@
 //! Floating Always-On-Top sticky screenshot window (Pin to Screen).
-//! - Drag anywhere to reposition
-//! - Scroll wheel to zoom (25%..200%)
+//! - Drag anywhere inside to reposition
+//! - Drag any corner or edge to resize (aspect-ratio locked)
+//! - Scroll wheel or `+` / `-` to zoom (20%..250%), `0` resets to 100%
 //! - Ctrl + Scroll wheel to adjust opacity (25%..100%)
 //! - Ctrl+C copies to clipboard · Esc / Double-Click / Right-Click closes
+//! - Windows 11 subtle rounded corners (`DWMWCP_ROUNDSMALL`) + border tinted to Settings accent color
 
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use shot_core::ImageBuf;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use shot_core::{AppSettings, ImageBuf};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateSolidBrush, DIB_RGB_COLORS,
     DeleteObject, EndPaint, FrameRect, HALFTONE, InvalidateRect, PAINTSTRUCT, SRCCOPY,
-    SetStretchBltMode, StretchDIBits,
+    ScreenToClient, SetStretchBltMode, StretchDIBits, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, HTCAPTION, IDC_SIZEALL, IsWindow, LWA_ALPHA, LoadCursorW,
-    MSG, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCCREATE,
+    GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindow, LWA_ALPHA, LoadCursorW, MSG, RegisterClassW,
+    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
     WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_SIZE, WM_SIZING, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_THICKFRAME,
 };
 
 use crate::clipboard::copy_image_to_clipboard;
+use crate::d2d::{apply_win11_pin_chrome, set_window_cloaked};
 use crate::icon::wide;
+
+const WMSZ_LEFT: u32 = 1;
+const WMSZ_TOP: u32 = 3;
+const WMSZ_TOPLEFT: u32 = 4;
+const WMSZ_TOPRIGHT: u32 = 5;
+const WMSZ_BOTTOM: u32 = 6;
+const WMSZ_BOTTOMLEFT: u32 = 7;
+#[cfg(test)]
+const WMSZ_BOTTOMRIGHT: u32 = 8;
+
+const MIN_ZOOM: f32 = 0.20;
+const MAX_ZOOM: f32 = 2.50;
+const MIN_W: f32 = 100.0;
+const MIN_H: f32 = 64.0;
+const RESIZE_GRIP: i32 = 7;
 
 struct PinState {
     image: ImageBuf,
     bgra: Vec<u8>,
     zoom: f32,
     alpha: u8,
+    accent_colorref: u32,
+    dwm_chrome: bool,
     closed: bool,
+}
+
+fn constrain_pin_rect(edge: u32, r: &mut RECT, img_w: u32, img_h: u32) -> f32 {
+    let iw = img_w.max(1) as f32;
+    let ih = img_h.max(1) as f32;
+    let aspect = iw / ih;
+
+    let min_w = MIN_W.max(iw * MIN_ZOOM).min(iw * MAX_ZOOM);
+    let min_h = MIN_H.max(ih * MIN_ZOOM).min(ih * MAX_H_FACTOR);
+    let mut w = (r.right - r.left).max(1) as f32;
+    let mut h = (r.bottom - r.top).max(1) as f32;
+
+    let use_height = matches!(edge, WMSZ_TOP | WMSZ_BOTTOM);
+    if use_height {
+        h = h.clamp(min_h, ih * MAX_ZOOM);
+        w = h * aspect;
+        if w < min_w {
+            w = min_w;
+            h = w / aspect;
+        } else if w > iw * MAX_ZOOM {
+            w = iw * MAX_ZOOM;
+            h = w / aspect;
+        }
+    } else {
+        w = w.clamp(min_w, iw * MAX_ZOOM);
+        h = w / aspect;
+        if h < min_h {
+            h = min_h;
+            w = h * aspect;
+        } else if h > ih * MAX_ZOOM {
+            h = ih * MAX_ZOOM;
+            w = h * aspect;
+        }
+    }
+
+    let nw = w.round() as i32;
+    let nh = h.round() as i32;
+
+    match edge {
+        WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT => r.left = r.right - nw,
+        _ => r.right = r.left + nw,
+    }
+    match edge {
+        WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT => r.top = r.bottom - nh,
+        _ => r.bottom = r.top + nh,
+    }
+    (w / iw).clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+const MAX_H_FACTOR: f32 = MAX_ZOOM;
+
+unsafe fn apply_pin_zoom(hwnd: HWND, st: &mut PinState, next_zoom: f32) {
+    st.zoom = next_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+    let nw = ((st.image.width as f32 * st.zoom).round() as i32).max(MIN_W as i32);
+    let nh = ((st.image.height as f32 * st.zoom).round() as i32).max(MIN_H as i32);
+    unsafe {
+        let mut wr: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut wr);
+        let cx = (wr.left + wr.right) / 2;
+        let cy = (wr.top + wr.bottom) / 2;
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            cx - nw / 2,
+            cy - nh / 2,
+            nw,
+            nh,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
 }
 
 pub fn open_pinned(image: ImageBuf) {
@@ -43,6 +136,10 @@ pub fn open_pinned(image: ImageBuf) {
 }
 
 pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
+    let accent = AppSettings::load().accent.rgba();
+    let accent_colorref: u32 =
+        ((accent.b as u32) << 16) | ((accent.g as u32) << 8) | (accent.r as u32);
+
     let mut bgra = image.data.clone();
     for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
@@ -72,11 +169,13 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
             bgra,
             zoom: init_zoom,
             alpha: 255,
+            accent_colorref,
+            dwm_chrome: false,
             closed: false,
         });
 
         let hinst = GetModuleHandleW(std::ptr::null());
-        let cls = wide("DahodoShotPinClass");
+        let cls = wide("DahodoShotPinClassV2");
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(pin_wndproc),
@@ -84,7 +183,10 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
             cbWndExtra: 0,
             hInstance: hinst,
             hIcon: std::ptr::null_mut(),
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL),
+            hCursor: LoadCursorW(
+                std::ptr::null_mut(),
+                windows_sys::Win32::UI::WindowsAndMessaging::IDC_SIZEALL,
+            ),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: cls.as_ptr(),
@@ -96,7 +198,7 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             cls.as_ptr(),
             wide("Dahodo Shot — Pinned").as_ptr(),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP | WS_THICKFRAME,
             wx,
             wy,
             init_w,
@@ -110,8 +212,12 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
             return;
         }
 
+        set_window_cloaked(hwnd, true);
+        state.dwm_chrome = apply_win11_pin_chrome(hwnd, accent);
         SetLayeredWindowAttributes(hwnd, 0, state.alpha, LWA_ALPHA);
         ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        set_window_cloaked(hwnd, false);
         SetForegroundWindow(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -138,6 +244,9 @@ unsafe extern "system" fn pin_wndproc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
+        if msg == WM_NCCALCSIZE && wparam != 0 {
+            return 0;
+        }
 
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinState;
         if ptr.is_null() {
@@ -147,7 +256,42 @@ unsafe extern "system" fn pin_wndproc(
 
         match msg {
             WM_ERASEBKGND => 1,
-            WM_NCHITTEST => HTCAPTION as LRESULT,
+            WM_NCHITTEST => {
+                let mut pt = POINT {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                ScreenToClient(hwnd, &mut pt);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let l = pt.x < RESIZE_GRIP;
+                let r = pt.x >= rc.right - RESIZE_GRIP;
+                let t = pt.y < RESIZE_GRIP;
+                let b = pt.y >= rc.bottom - RESIZE_GRIP;
+                let hit = match (l, r, t, b) {
+                    (true, _, true, _) => HTTOPLEFT,
+                    (_, true, true, _) => HTTOPRIGHT,
+                    (true, _, _, true) => HTBOTTOMLEFT,
+                    (_, true, _, true) => HTBOTTOMRIGHT,
+                    (true, _, _, _) => HTLEFT,
+                    (_, true, _, _) => HTRIGHT,
+                    (_, _, true, _) => HTTOP,
+                    (_, _, _, true) => HTBOTTOM,
+                    _ => HTCAPTION,
+                };
+                hit as LRESULT
+            }
+            WM_SIZING => {
+                if lparam != 0 {
+                    let r = &mut *(lparam as *mut RECT);
+                    st.zoom = constrain_pin_rect(wparam as u32, r, st.image.width, st.image.height);
+                }
+                1
+            }
+            WM_SIZE => {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
             WM_NCLBUTTONDBLCLK | WM_LBUTTONDBLCLK | WM_NCRBUTTONUP | WM_RBUTTONUP => {
                 DestroyWindow(hwnd);
                 0
@@ -155,10 +299,17 @@ unsafe extern "system" fn pin_wndproc(
             WM_KEYDOWN => {
                 let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
                 let vk = wparam as u32;
-                if vk == VK_ESCAPE as u32 {
-                    DestroyWindow(hwnd);
-                } else if vk == 0x43 && ctrl {
-                    let _ = copy_image_to_clipboard(&st.image);
+                match vk {
+                    k if k == VK_ESCAPE as u32 => {
+                        DestroyWindow(hwnd);
+                    }
+                    0x43 if ctrl => {
+                        let _ = copy_image_to_clipboard(&st.image);
+                    }
+                    0xBB | 0x6B => apply_pin_zoom(hwnd, st, st.zoom * 1.10),
+                    0xBD | 0x6D => apply_pin_zoom(hwnd, st, st.zoom * 0.91),
+                    0x30 | 0x60 => apply_pin_zoom(hwnd, st, 1.0),
+                    _ => {}
                 }
                 0
             }
@@ -171,23 +322,7 @@ unsafe extern "system" fn pin_wndproc(
                     SetLayeredWindowAttributes(hwnd, 0, st.alpha, LWA_ALPHA);
                 } else {
                     let factor = if delta > 0 { 1.10 } else { 0.91 };
-                    st.zoom = (st.zoom * factor).clamp(0.20, 2.20);
-                    let nw = ((st.image.width as f32 * st.zoom).round() as i32).max(100);
-                    let nh = ((st.image.height as f32 * st.zoom).round() as i32).max(64);
-                    let mut wr: RECT = std::mem::zeroed();
-                    GetWindowRect(hwnd, &mut wr);
-                    let cx = (wr.left + wr.right) / 2;
-                    let cy = (wr.top + wr.bottom) / 2;
-                    SetWindowPos(
-                        hwnd,
-                        std::ptr::null_mut(),
-                        cx - nw / 2,
-                        cy - nh / 2,
-                        nw,
-                        nh,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    apply_pin_zoom(hwnd, st, st.zoom * factor);
                 }
                 0
             }
@@ -232,10 +367,12 @@ unsafe extern "system" fn pin_wndproc(
                     SRCCOPY,
                 );
 
-                // Crisp 1px Volt Lime accent border so pinned card stands out cleanly over dark apps
-                let rim = CreateSolidBrush(0x004A_F5D4);
-                FrameRect(hdc, &rc, rim);
-                DeleteObject(rim);
+                // Fallback 1px accent rim on systems where DWM border/corner styling is unavailable.
+                if !st.dwm_chrome {
+                    let rim = CreateSolidBrush(st.accent_colorref);
+                    FrameRect(hdc, &rc, rim);
+                    DeleteObject(rim);
+                }
 
                 EndPaint(hwnd, &ps);
                 0
@@ -247,5 +384,61 @@ unsafe extern "system" fn pin_wndproc(
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constrain_pin_rect_locks_aspect_on_corner_and_edges() {
+        let mut br = RECT {
+            left: 100,
+            top: 100,
+            right: 500,
+            bottom: 450,
+        };
+        let z = constrain_pin_rect(WMSZ_BOTTOMRIGHT, &mut br, 800, 400);
+        assert_eq!(br.left, 100);
+        assert_eq!(br.top, 100);
+        assert_eq!(br.right - br.left, 400);
+        assert_eq!(br.bottom - br.top, 200);
+        assert!((z - 0.5).abs() < 0.01);
+
+        let mut left = RECT {
+            left: 300,
+            top: 100,
+            right: 500,
+            bottom: 300,
+        };
+        constrain_pin_rect(WMSZ_LEFT, &mut left, 800, 400);
+        assert_eq!(left.right, 500);
+        assert_eq!(left.right - left.left, 200);
+        assert_eq!(left.bottom - left.top, 100);
+
+        let mut top = RECT {
+            left: 100,
+            top: 50,
+            right: 300,
+            bottom: 350,
+        };
+        constrain_pin_rect(WMSZ_TOP, &mut top, 800, 400);
+        assert_eq!(top.bottom, 350);
+        assert_eq!(top.bottom - top.top, 300);
+        assert_eq!(top.right - top.left, 600);
+    }
+
+    #[test]
+    fn constrain_pin_rect_clamps_minimum_size() {
+        let mut tiny = RECT {
+            left: 0,
+            top: 0,
+            right: 20,
+            bottom: 10,
+        };
+        constrain_pin_rect(WMSZ_BOTTOMRIGHT, &mut tiny, 800, 400);
+        assert!(tiny.right - tiny.left >= 160);
+        assert!(tiny.bottom - tiny.top >= 80);
     }
 }
