@@ -15,7 +15,7 @@ use crate::glyphs::draw_number;
 use crate::model::{
     Annotation, ArrowStyle, BackdropPreset, BeautifyConfig, CloudArcSize, Document, Edge, ImageBuf,
     PointF, RectI, Rgba, ShapeStyle, TextNoteStyle, default_arrow_ctrl, elbow_polyline,
-    smooth_polyline,
+    points_bounds, rect_center, rect_corners_rotated, smooth_polyline,
 };
 
 /// Layers painted under a mark so it stands out: (vertical offset, extra width, colour).
@@ -231,6 +231,106 @@ pub fn apply_pixelate_redact(img: &mut ImageBuf, rect: RectI, block_size: u32) {
     }
 }
 
+/// Apply mosaic pixelation redaction respecting box rotation (`angle` in radians around rect center).
+pub fn apply_pixelate_redact_rotated(img: &mut ImageBuf, rect: RectI, angle: f32, block_size: u32) {
+    if angle.abs() < 1e-4 {
+        apply_pixelate_redact(img, rect, block_size);
+        return;
+    }
+    let (bx, by, bw, bh) = points_bounds(&rect_corners_rotated(rect, angle));
+    let aabb = RectI::from_points(
+        bx.floor() as i32,
+        by.floor() as i32,
+        (bx + bw).ceil() as i32,
+        (by + bh).ceil() as i32,
+    )
+    .clamp(img.width, img.height);
+    if aabb.is_empty() {
+        return;
+    }
+    let bs = block_size.max(4) as i32;
+    let cell = bs * 4;
+    let sw = img.width as usize;
+    let c = rect_center(rect);
+    let (sin_n, cos_n) = (-angle).sin_cos();
+    let rx0 = rect.x as f32;
+    let ry0 = rect.y as f32;
+    let rx1 = (rect.x + rect.w) as f32;
+    let ry1 = (rect.y + rect.h) as f32;
+    let local_pos = |px: i32, py: i32| -> Option<(f32, f32)> {
+        let dx = px as f32 + 0.5 - c.x;
+        let dy = py as f32 + 0.5 - c.y;
+        let lx = c.x + dx * cos_n - dy * sin_n;
+        let ly = c.y + dx * sin_n + dy * cos_n;
+        if lx >= rx0 && lx <= rx1 && ly >= ry0 && ly <= ry1 {
+            Some((lx, ly))
+        } else {
+            None
+        }
+    };
+    let cells = |from: i32, len: i32| {
+        let n = (len / cell).max(1);
+        (0..n).map(move |i| {
+            let a = from + i * cell;
+            (a, if i == n - 1 { from + len } else { a + cell })
+        })
+    };
+    for (y0, y1) in cells(aabb.y, aabb.h) {
+        for (x0, x1) in cells(aabb.x, aabb.w) {
+            let (mut sum, mut sq) = ([0f64; 4], [0f64; 4]);
+            let mut cnt = 0f64;
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    if local_pos(px, py).is_some() {
+                        let off = (py as usize * sw + px as usize) * 4;
+                        for ch in 0..4 {
+                            let v = img.data[off + ch] as f64;
+                            sum[ch] += v;
+                            sq[ch] += v * v;
+                        }
+                        cnt += 1.0;
+                    }
+                }
+            }
+            if cnt == 0.0 {
+                continue;
+            }
+            let mean = sum.map(|s| s / cnt);
+            let dev: [f64; 4] =
+                std::array::from_fn(|ch| (sq[ch] / cnt - mean[ch] * mean[ch]).max(0.0).sqrt());
+            let is_flat = dev[0] < 4.0 && dev[1] < 4.0 && dev[2] < 4.0;
+            let light = mean[0] + mean[1] + mean[2] >= 3.0 * 128.0;
+            let ink = if light { 0.0 } else { 255.0 };
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    if let Some((lx, ly)) = local_pos(px, py) {
+                        let n = mosaic_noise(
+                            ((lx - rx0) / bs as f32).floor() as i32,
+                            ((ly - ry0) / bs as f32).floor() as i32,
+                        ) as f64;
+                        let off = (py as usize * sw + px as usize) * 4;
+                        if is_flat {
+                            let k = n * 0.22 + 0.22;
+                            for ch in 0..3 {
+                                img.data[off + ch] =
+                                    (mean[ch] + (ink - mean[ch]) * k).round().clamp(0.0, 255.0)
+                                        as u8;
+                            }
+                            img.data[off + 3] = 255;
+                        } else {
+                            for ch in 0..3 {
+                                img.data[off + ch] =
+                                    (mean[ch] + dev[ch] * n).round().clamp(0.0, 255.0) as u8;
+                            }
+                            img.data[off + 3] = mean[3].round() as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
@@ -263,6 +363,7 @@ pub fn draw_shape_styled(
     color: Rgba,
     thickness: f32,
     style: ShapeStyle,
+    angle: f32,
     edge: Edge,
 ) {
     if w <= 1.0 || h <= 1.0 {
@@ -270,13 +371,28 @@ pub fn draw_shape_styled(
     }
     let path = match style {
         ShapeStyle::Ellipse => Rect::from_xywh(x, y, w, h).and_then(PathBuilder::from_oval),
+        ShapeStyle::Triangle => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(x + w * 0.5, y);
+            pb.line_to(x + w, y + h);
+            pb.line_to(x, y + h);
+            pb.close();
+            pb.finish()
+        }
         ShapeStyle::Rect | ShapeStyle::DashedRect | ShapeStyle::FilledBox => {
             rounded_rect_path(x, y, w, h, radius)
         }
     };
-    let Some(path) = path else {
+    let Some(mut path) = path else {
         return;
     };
+    if angle.abs() > 1e-4 {
+        let xf = Transform::from_rotate_at(angle.to_degrees(), x + w * 0.5, y + h * 0.5);
+        let Some(rot) = path.transform(xf) else {
+            return;
+        };
+        path = rot;
+    }
 
     let dash = if style == ShapeStyle::DashedRect {
         StrokeDash::new(
@@ -288,12 +404,17 @@ pub fn draw_shape_styled(
     };
 
     underlay_stroke(pm, &path, thickness, dash.clone(), edge);
-    if style == ShapeStyle::FilledBox {
+    if matches!(style, ShapeStyle::FilledBox | ShapeStyle::Triangle) {
         let mut fill = Paint {
             anti_alias: true,
             ..Paint::default()
         };
-        fill.set_color(Color::from_rgba8(color.r, color.g, color.b, 56));
+        let a = if style == ShapeStyle::Triangle {
+            44
+        } else {
+            56
+        };
+        fill.set_color(Color::from_rgba8(color.r, color.g, color.b, a));
         pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
     }
 
@@ -612,6 +733,7 @@ fn draw_cloud_outline(
     color: Color,
     thickness: f32,
     edge: Edge,
+    rotate: Option<(f32, PointF)>,
 ) {
     if segs.is_empty() {
         return;
@@ -622,9 +744,18 @@ fn draw_cloud_outline(
         pb.cubic_to(c1.x, c1.y, c2.x, c2.y, end.x, end.y);
     }
     pb.close();
-    let Some(path) = pb.finish() else {
+    let Some(mut path) = pb.finish() else {
         return;
     };
+    if let Some((angle, c)) = rotate
+        && angle.abs() >= 1e-4
+    {
+        let Some(p) = path.transform(Transform::from_rotate_at(angle.to_degrees(), c.x, c.y))
+        else {
+            return;
+        };
+        path = p;
+    }
     underlay_stroke(pm, &path, thickness, None, edge);
     let mut paint = Paint {
         anti_alias: true,
@@ -994,7 +1125,7 @@ pub fn draw_arrow_styled(
     }
 
     match style {
-        ArrowStyle::Sleek | ArrowStyle::Curved | ArrowStyle::Elbow => {
+        ArrowStyle::Sleek | ArrowStyle::Curved | ArrowStyle::Elbow | ArrowStyle::Path => {
             let ux = dx / len;
             let uy = dy / len;
             let px = -uy;
@@ -1042,6 +1173,111 @@ pub fn draw_arrow_styled(
     }
 }
 
+fn draw_path_arrow(
+    pm: &mut PixmapMut<'_>,
+    points: &[PointF],
+    color: Rgba,
+    thickness: f32,
+    edge: Edge,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let end = points[points.len() - 1];
+    let prev = points[points.len() - 2];
+    let dx = end.x - prev.x;
+    let dy = end.y - prev.y;
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let (ux, uy) = (dx / len, dy / len);
+    let head_len = (thickness * 4.2).max(14.0).min(len * 0.65);
+    let head_w = head_len * 0.56;
+    let shaft_end = PointF::new(
+        end.x - ux * (head_len * 0.72),
+        end.y - uy * (head_len * 0.72),
+    );
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(points[0].x, points[0].y);
+    for p in &points[1..points.len() - 1] {
+        pb.line_to(p.x, p.y);
+    }
+    if len > 2.0 {
+        pb.line_to(shaft_end.x, shaft_end.y);
+    } else {
+        pb.line_to(end.x, end.y);
+    }
+
+    let head = build_concave_head(end, ux, uy, head_len, head_w);
+    if let Some(shaft) = pb.finish() {
+        underlay_stroke(pm, &shaft, thickness, None, edge);
+        if let Some(ref h) = head {
+            underlay_fill(pm, h, edge);
+        }
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(to_skia_color(color));
+        pm.stroke_path(
+            &shaft,
+            &paint,
+            &Stroke {
+                width: thickness.max(2.6),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+        if let Some(ref h) = head {
+            pm.fill_path(h, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+}
+
+fn draw_triangle(
+    pm: &mut PixmapMut<'_>,
+    points: &[PointF; 3],
+    color: Rgba,
+    thickness: f32,
+    edge: Edge,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(points[0].x, points[0].y);
+    pb.line_to(points[1].x, points[1].y);
+    pb.line_to(points[2].x, points[2].y);
+    pb.close();
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    underlay_stroke(pm, &path, thickness, None, edge);
+    let mut fill = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    fill.set_color(Color::from_rgba8(color.r, color.g, color.b, 44));
+    pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color(to_skia_color(color));
+    pm.stroke_path(
+        &path,
+        &paint,
+        &Stroke {
+            width: thickness.max(2.2),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        },
+        Transform::identity(),
+        None,
+    );
+}
+
 /// Corner radius of a note card, shared with the live typing preview.
 pub fn note_radius(font_px: i32, k: f32) -> f32 {
     (font_px as f32 * 0.45).clamp(7.0 * k, 13.0 * k)
@@ -1054,14 +1290,27 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, doc: &Document) {
         Annotation::Blur { .. } => {
             // Applied directly to source pixels prior to vector pass.
         }
-        Annotation::Highlight { rect, color } => {
-            let r = rect.clamp(pm.width(), pm.height());
-            if r.is_empty() {
-                return;
-            }
-            if let Some(path) =
+        Annotation::Highlight { rect, angle, color } => {
+            let path = if angle.abs() < 1e-4 {
+                let r = rect.clamp(pm.width(), pm.height());
+                if r.is_empty() {
+                    return;
+                }
                 rounded_rect_path(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 5.0 * k)
-            {
+            } else if rect.w > 0 && rect.h > 0 {
+                let c = rect_center(*rect);
+                rounded_rect_path(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    5.0 * k,
+                )
+                .and_then(|p| p.transform(Transform::from_rotate_at(angle.to_degrees(), c.x, c.y)))
+            } else {
+                None
+            };
+            if let Some(path) = path {
                 let mut fill = Paint::default();
                 fill.set_color(Color::from_rgba8(color.r, color.g, color.b, 118));
                 fill.anti_alias = true;
@@ -1120,43 +1369,76 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, doc: &Document) {
         }
         Annotation::Rect {
             rect,
+            angle,
             color,
             thickness,
             style,
         } => {
-            let r = rect.clamp(pm.width(), pm.height());
-            if r.is_empty() {
+            if rect.w <= 0 || rect.h <= 0 {
                 return;
             }
             let mut pm_mut = pm.as_mut();
             draw_shape_styled(
                 &mut pm_mut,
-                r.x as f32,
-                r.y as f32,
-                r.w as f32,
-                r.h as f32,
+                rect.x as f32,
+                rect.y as f32,
+                rect.w as f32,
+                rect.h as f32,
                 8.0 * k,
                 *color,
                 *thickness,
                 *style,
+                *angle,
                 edge,
             );
         }
+        Annotation::Path {
+            points,
+            color,
+            thickness,
+        } => {
+            let mut pm_mut = pm.as_mut();
+            draw_path_arrow(&mut pm_mut, points, *color, *thickness, edge);
+        }
+        Annotation::Triangle {
+            points,
+            color,
+            thickness,
+        } => {
+            let mut pm_mut = pm.as_mut();
+            draw_triangle(&mut pm_mut, points, *color, *thickness, edge);
+        }
         Annotation::Cloud {
             rect,
+            angle,
             color,
             thickness,
             arc_size,
             ..
         } => {
-            let r = rect.clamp(pm.width(), pm.height());
-            if r.is_empty() {
-                return;
+            if angle.abs() < 1e-4 {
+                let r = rect.clamp(pm.width(), pm.height());
+                if r.is_empty() {
+                    return;
+                }
+                let (x, y, w, h) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+                let puffs = build_cloud_scallops(x, y, w, h, arc_size.arc_px(k, w, h));
+                let color = to_skia_color(*color);
+                draw_cloud_outline(&mut pm.as_mut(), puffs, color, *thickness, edge, None);
+            } else if rect.w > 0 && rect.h > 0 {
+                let (x, y, w, h) = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
+                let puffs = build_cloud_scallops(x, y, w, h, arc_size.arc_px(k, w, h));
+                let color = to_skia_color(*color);
+                let c = rect_center(*rect);
+                draw_cloud_outline(
+                    &mut pm.as_mut(),
+                    puffs,
+                    color,
+                    *thickness,
+                    edge,
+                    Some((*angle, c)),
+                );
             }
-            let (x, y, w, h) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
-            let puffs = build_cloud_scallops(x, y, w, h, arc_size.arc_px(k, w, h));
-            let color = to_skia_color(*color);
-            draw_cloud_outline(&mut pm.as_mut(), puffs, color, *thickness, edge);
         }
         Annotation::CloudFreehand {
             points,
@@ -1171,7 +1453,7 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, doc: &Document) {
             let (_, _, w, h) = ann.bounds();
             let puffs = build_freehand_cloud_scallops(points, arc_size.arc_px(k, w, h), true);
             let color = to_skia_color(*color);
-            draw_cloud_outline(&mut pm.as_mut(), puffs, color, *thickness, edge);
+            draw_cloud_outline(&mut pm.as_mut(), puffs, color, *thickness, edge, None);
         }
         Annotation::Arrow {
             start,
@@ -1337,12 +1619,22 @@ pub fn render_annotated(doc: &Document, preview: Option<&Annotation>) -> ImageBu
 
     // Pass 1: Irreversible pixelation redactions
     for ann in &doc.annotations {
-        if let Annotation::Blur { rect, block_size } = ann {
-            apply_pixelate_redact(&mut base, *rect, *block_size);
+        if let Annotation::Blur {
+            rect,
+            angle,
+            block_size,
+        } = ann
+        {
+            apply_pixelate_redact_rotated(&mut base, *rect, *angle, *block_size);
         }
     }
-    if let Some(Annotation::Blur { rect, block_size }) = preview {
-        apply_pixelate_redact(&mut base, *rect, *block_size);
+    if let Some(Annotation::Blur {
+        rect,
+        angle,
+        block_size,
+    }) = preview
+    {
+        apply_pixelate_redact_rotated(&mut base, *rect, *angle, *block_size);
     }
 
     // Pass 2: Crisp anti-aliased vector annotations
@@ -1754,6 +2046,7 @@ pub fn make_demo_document() -> Document {
             w: 326,
             h: 196,
         },
+        angle: 0.0,
         block_size: 14,
     });
     // 2. Revision Cloud callout around middle KPI card
@@ -1765,6 +2058,7 @@ pub fn make_demo_document() -> Document {
             w: 292,
             h: 140,
         },
+        angle: 0.0,
         color: Rgba::LIME,
         thickness: 3.4,
         arc_size: CloudArcSize::Medium,
@@ -1912,6 +2206,7 @@ mod tests {
                 w: 90,
                 h: 20,
             },
+            angle: 0.0,
             block_size: 14,
         };
         doc.push(blur(70));
@@ -2019,6 +2314,7 @@ mod tests {
                 w: 140,
                 h: 80,
             },
+            angle: 0.0,
             color: Rgba::CORAL,
             thickness: 3.5,
             arc_size: CloudArcSize::Medium,
@@ -2098,6 +2394,7 @@ mod tests {
                     w: 44,
                     h: 44,
                 },
+                angle: 0.0,
                 color: Rgba::LIME,
                 thickness: 3.0,
                 style: *style,
@@ -2247,6 +2544,7 @@ mod tests {
                 w: 120,
                 h: 80,
             },
+            angle: 0.0,
             color: Rgba::RED,
             thickness: 3.0,
             arc_size: CloudArcSize::Medium,
@@ -2276,5 +2574,228 @@ mod tests {
             BackdropPreset::Auto.resolve(true),
             BackdropPreset::ArcticFrost
         );
+    }
+
+    #[test]
+    fn rotated_rect_path_and_triangle_interact_and_render() {
+        use crate::model::HandleKind;
+        let mut rect = Annotation::Rect {
+            rect: RectI {
+                x: 100,
+                y: 100,
+                w: 120,
+                h: 60,
+            },
+            angle: 0.0,
+            color: Rgba::RED,
+            thickness: 3.0,
+            style: ShapeStyle::FilledBox,
+        };
+        let c = PointF::new(160.0, 130.0);
+        rect.drag_handle(HandleKind::Rotate, PointF::new(260.0, 130.0), true);
+        let Annotation::Rect {
+            angle,
+            rect: base_r,
+            ..
+        } = rect
+        else {
+            panic!("expected Rect");
+        };
+        assert!((angle - std::f32::consts::FRAC_PI_2).abs() < 0.02);
+        assert!(rect.hit_test(PointF::new(160.0, 180.0), 4.0));
+        assert!(!rect.hit_test(PointF::new(215.0, 130.0), 4.0));
+        let before = crate::model::rect_corners_rotated(base_r, angle)[3];
+        rect.drag_handle(
+            HandleKind::RectTL,
+            PointF::new(c.x + 40.0, c.y - 70.0),
+            false,
+        );
+        let Annotation::Rect {
+            rect: after_r,
+            angle: after_a,
+            ..
+        } = rect
+        else {
+            panic!("expected Rect");
+        };
+        let after = crate::model::rect_corners_rotated(after_r, after_a)[3];
+        assert!(before.dist(after) < 2.0);
+
+        let mut path = Annotation::Path {
+            points: vec![
+                PointF::new(20.0, 20.0),
+                PointF::new(90.0, 120.0),
+                PointF::new(180.0, 40.0),
+            ],
+            color: Rgba::MINT,
+            thickness: 3.0,
+        };
+        assert!(path.hit_test(PointF::new(90.0, 120.0), 8.0));
+        path.drag_handle(HandleKind::Vertex(1), PointF::new(100.0, 140.0), false);
+        assert!(path.hit_test(PointF::new(100.0, 140.0), 8.0));
+        path.translate(10.0, 5.0);
+
+        let mut tri = Annotation::Triangle {
+            points: [
+                PointF::new(250.0, 40.0),
+                PointF::new(340.0, 160.0),
+                PointF::new(200.0, 160.0),
+            ],
+            color: Rgba::AMBER,
+            thickness: 3.0,
+        };
+        assert!(tri.hit_test(PointF::new(260.0, 130.0), 4.0));
+        assert!(!tri.hit_test(PointF::new(200.0, 40.0), 4.0));
+        tri.drag_handle(HandleKind::Vertex(0), PointF::new(270.0, 30.0), false);
+
+        let mut doc = Document::new(ImageBuf::new_solid(400, 240, Rgba::new(16, 18, 22, 255)));
+        doc.push(rect);
+        doc.push(path);
+        doc.push(tri);
+        let out = render_final(&doc, None);
+        let changed = out
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] != 16 || p[1] != 18 || p[2] != 22)
+            .count();
+        assert!(changed > 500);
+    }
+
+    #[test]
+    fn all_drawn_shapes_support_rotation() {
+        use crate::model::HandleKind;
+
+        let base_bg = Rgba::new(24, 26, 30, 255);
+        let mut cloud = Annotation::Cloud {
+            id: 10,
+            rect: RectI {
+                x: 60,
+                y: 60,
+                w: 120,
+                h: 60,
+            },
+            angle: 0.0,
+            color: Rgba::LIME,
+            thickness: 3.0,
+            arc_size: CloudArcSize::Medium,
+        };
+        cloud.drag_handle(HandleKind::Rotate, PointF::new(240.0, 90.0), true);
+        assert!(
+            matches!(cloud, Annotation::Cloud { angle, .. } if (angle - std::f32::consts::FRAC_PI_2).abs() < 0.02)
+        );
+        assert!(cloud.hit_test(PointF::new(150.0, 90.0), 4.0));
+        assert!(cloud.rotate_handle_stem().is_some());
+
+        let mut hl = Annotation::Highlight {
+            rect: RectI {
+                x: 200,
+                y: 60,
+                w: 100,
+                h: 40,
+            },
+            angle: 0.0,
+            color: Rgba::AMBER,
+        };
+        hl.drag_handle(HandleKind::Rotate, PointF::new(340.0, 80.0), true);
+        assert!(hl.hit_test(PointF::new(250.0, 120.0), 4.0));
+        assert!(!hl.hit_test(PointF::new(295.0, 80.0), 2.0));
+        assert!(hl.rotate_handle_stem().is_some());
+
+        let mut blur = Annotation::Blur {
+            rect: RectI {
+                x: 100,
+                y: 120,
+                w: 120,
+                h: 40,
+            },
+            angle: 0.0,
+            block_size: 12,
+        };
+        // Rotate 45° around (160, 140)
+        blur.drag_handle(HandleKind::Rotate, PointF::new(220.0, 80.0), true);
+        assert!(
+            matches!(blur, Annotation::Blur { angle, .. } if (angle - std::f32::consts::FRAC_PI_4).abs() < 0.02)
+        );
+        assert!(blur.hit_test(PointF::new(160.0, 140.0), 2.0));
+        assert!(blur.rotate_handle_stem().is_some());
+
+        let mut blur_doc = Document::new(ImageBuf::new_solid(340, 260, base_bg));
+        blur_doc.beautify.enabled = false;
+        blur_doc.push(blur.clone());
+        let blur_out = render_annotated(&blur_doc, None);
+        let px = |x: u32, y: u32| {
+            let off = ((y * blur_out.width + x) * 4) as usize;
+            (
+                blur_out.data[off],
+                blur_out.data[off + 1],
+                blur_out.data[off + 2],
+            )
+        };
+        // Center of rotated blur must be modified; far AABB corner must stay untouched.
+        assert_ne!(px(160, 140), (base_bg.r, base_bg.g, base_bg.b));
+        assert_eq!(px(108, 92), (base_bg.r, base_bg.g, base_bg.b));
+
+        // Point-based shapes: Triangle, Path, CloudFreehand, Pen all expose Rotate handle & rotate around center.
+        let tri = Annotation::Triangle {
+            points: [
+                PointF::new(40.0, 10.0),
+                PointF::new(80.0, 70.0),
+                PointF::new(0.0, 70.0),
+            ],
+            color: Rgba::RED,
+            thickness: 3.0,
+        };
+        let path = Annotation::Path {
+            points: vec![
+                PointF::new(10.0, 10.0),
+                PointF::new(60.0, 40.0),
+                PointF::new(110.0, 10.0),
+            ],
+            color: Rgba::MINT,
+            thickness: 3.0,
+        };
+        let cf = Annotation::CloudFreehand {
+            id: 11,
+            points: vec![
+                PointF::new(10.0, 10.0),
+                PointF::new(90.0, 10.0),
+                PointF::new(90.0, 60.0),
+                PointF::new(10.0, 60.0),
+            ],
+            color: Rgba::CORAL,
+            thickness: 3.0,
+            arc_size: CloudArcSize::Medium,
+        };
+        let pen = Annotation::Pen {
+            points: vec![PointF::new(10.0, 20.0), PointF::new(90.0, 20.0)],
+            color: Rgba::BLUE,
+            thickness: 3.0,
+        };
+        for ann in [&tri, &path, &cf, &pen] {
+            assert!(ann.is_point_rotatable());
+            assert!(ann.rotate_handle_stem().is_some());
+            assert!(ann.handles().iter().any(|(k, _)| *k == HandleKind::Rotate));
+            let (bx, by, bw, bh) = ann.bounds();
+            let c = PointF::new(bx + bw * 0.5, by + bh * 0.5);
+            let rot = ann.rotated_by(c, std::f32::consts::FRAC_PI_2);
+            assert_ne!(rot.bounds().0.round() as i32, ann.bounds().0.round() as i32);
+        }
+
+        // Smoke render Cloud + Highlight rotated together.
+        let mut doc = Document::new(ImageBuf::new_solid(360, 220, base_bg));
+        doc.beautify.enabled = false;
+        doc.push(cloud);
+        doc.push(hl);
+        let out = render_annotated(&doc, None);
+        let changed = out
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] != base_bg.r || p[1] != base_bg.g || p[2] != base_bg.b)
+            .count();
+        assert!(changed > 300);
     }
 }

@@ -565,7 +565,7 @@ impl SettingsState {
                     cw_in,
                     tr.row_shape_style,
                     "",
-                    w_seg4,
+                    w_seg5,
                     &[
                         (
                             tr.shape_rect,
@@ -586,6 +586,11 @@ impl SettingsState {
                             tr.shape_filled,
                             self.settings.shape_style == ShapeStyle::FilledBox,
                             SettingAction::SetShapeStyle(ShapeStyle::FilledBox),
+                        ),
+                        (
+                            tr.shape_triangle,
+                            self.settings.shape_style == ShapeStyle::Triangle,
+                            SettingAction::SetShapeStyle(ShapeStyle::Triangle),
                         ),
                     ],
                 );
@@ -1687,13 +1692,14 @@ impl SettingsState {
                 },
                 s,
             );
+            let lbl_sz = if cols >= 7 { 9.8 * s } else { 10.8 * s };
             self.d2d.draw_text(
                 tr.arrow_label(*style),
                 tx,
                 ty + 27.0 * s,
                 tw,
                 18.0 * s,
-                10.8 * s,
+                lbl_sz,
                 if active { 600 } else { 400 },
                 TextAlign::Center,
                 if active {

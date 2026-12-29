@@ -30,7 +30,7 @@ A native Windows screenshot tool in one small file, under 2 MB. Everything runs 
 
 1. **`PrtSc`** to capture a window or drag a region. You edit right where you captured, or in a window if you prefer.
 2. **`Shift+X`** to find and mask phone numbers, emails and keys. For [prices](#hide-prices), press `X` and click one.
-3. Mark it up: [revision clouds with notes](#clouds-and-notes), arrows you can bend, step numbers, highlighter, crop. The app remembers the last tool and colour you picked.
+3. Mark it up: [revision clouds with notes](#clouds-and-notes), bendable & zigzag path arrows, rotatable shapes, 3-point triangles, step numbers, highlighter, crop. The app remembers the last tool and colour you picked.
 4. **`Enter`** copies and closes. No file is left on your desktop unless you ask for one.
 
 <div align="center">
@@ -139,6 +139,8 @@ Checked in December 2026 against the [Snipping Tool](https://support.microsoft.c
 |---|---|
 | Right-click a tool or a placed shape | Change its style |
 | Right-click a colour | Pick any colour for that slot |
+| Drag the rotate knob above any shape | Rotate freely (hold `Shift` for 15° snap; double-click to reset box shapes to 0°) |
+| Path arrow / Triangle | Click vertices (`Shift` for 45°, `Backspace` to undo vertex, double-click / right-click / `Enter` to finish) |
 | Hold `Shift` while drawing | 45° arrows, squares and circles, smoother pen |
 | Draw a cloud, then just type | Note with an arrow that follows the cloud (`Esc` to skip) |
 | `T` with a cloud selected | Note for that cloud |

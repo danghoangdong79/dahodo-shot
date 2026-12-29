@@ -266,6 +266,178 @@ fn dist_to_segment(p: PointF, a: PointF, b: PointF) -> f32 {
     p.dist(PointF::new(a.x + t * dx, a.y + t * dy))
 }
 
+/// Rotate `p` around `center` by `angle` radians (clockwise in screen coordinates).
+pub fn rotate_point(p: PointF, center: PointF, angle: f32) -> PointF {
+    let (s, c) = angle.sin_cos();
+    let dx = p.x - center.x;
+    let dy = p.y - center.y;
+    PointF::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c)
+}
+
+pub fn rect_center(rect: RectI) -> PointF {
+    PointF::new(
+        rect.x as f32 + rect.w as f32 * 0.5,
+        rect.y as f32 + rect.h as f32 * 0.5,
+    )
+}
+
+/// World-space `[TL, TR, BL, BR]` corners of a rectangle rotated around its center.
+pub fn rect_corners_rotated(rect: RectI, angle: f32) -> [PointF; 4] {
+    let x0 = rect.x as f32;
+    let y0 = rect.y as f32;
+    let x1 = (rect.x + rect.w) as f32;
+    let y1 = (rect.y + rect.h) as f32;
+    let raw = [
+        PointF::new(x0, y0),
+        PointF::new(x1, y0),
+        PointF::new(x0, y1),
+        PointF::new(x1, y1),
+    ];
+    if angle.abs() < 1e-4 {
+        return raw;
+    }
+    let c = rect_center(rect);
+    raw.map(|p| rotate_point(p, c, angle))
+}
+
+/// Position of the rotation knob sitting just above the rotated rectangle's top edge.
+pub fn rect_rotate_handle_pos(rect: RectI, angle: f32) -> PointF {
+    let c = rect_center(rect);
+    let top_mid = PointF::new(c.x, rect.y as f32 - 30.0);
+    if angle.abs() < 1e-4 {
+        top_mid
+    } else {
+        rotate_point(top_mid, c, angle)
+    }
+}
+
+/// Snap a rotation angle (radians): 15° steps with Shift, gentle ~2.5° snap to 0°/90°/180°/270° otherwise.
+pub fn snap_rotation_angle(raw: f32, shift: bool) -> f32 {
+    if shift {
+        let step = std::f32::consts::PI / 12.0; // 15° snap
+        (raw / step).round() * step
+    } else {
+        let q = std::f32::consts::FRAC_PI_2;
+        let nearest = (raw / q).round() * q;
+        if (raw - nearest).abs() < 0.044 {
+            nearest
+        } else {
+            raw
+        }
+    }
+}
+
+fn drag_rotated_box_corner(rect: &mut RectI, angle: f32, k: HandleKind, pt: PointF, shift: bool) {
+    let (mut x0, mut y0, mut x1, mut y1) = (
+        rect.x as f32,
+        rect.y as f32,
+        (rect.x + rect.w) as f32,
+        (rect.y + rect.h) as f32,
+    );
+    let anchor = match k {
+        HandleKind::RectTL => PointF::new(x1, y1),
+        HandleKind::RectTR => PointF::new(x0, y1),
+        HandleKind::RectBL => PointF::new(x1, y0),
+        HandleKind::RectBR => PointF::new(x0, y0),
+        _ => PointF::new(x0, y0),
+    };
+    if angle.abs() >= 1e-4 {
+        let c = rect_center(*rect);
+        let lp = rotate_point(pt, c, -angle);
+        let p = if shift { snap_square(anchor, lp) } else { lp };
+        match k {
+            HandleKind::RectTL => {
+                x0 = p.x;
+                y0 = p.y;
+            }
+            HandleKind::RectTR => {
+                x1 = p.x;
+                y0 = p.y;
+            }
+            HandleKind::RectBL => {
+                x0 = p.x;
+                y1 = p.y;
+            }
+            HandleKind::RectBR => {
+                x1 = p.x;
+                y1 = p.y;
+            }
+            _ => {}
+        }
+        let nw = (x1 - x0).abs().max(8.0);
+        let nh = (y1 - y0).abs().max(8.0);
+        let new_c_local = PointF::new((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        let new_c_world = rotate_point(new_c_local, c, angle);
+        *rect = RectI {
+            x: (new_c_world.x - nw * 0.5).round() as i32,
+            y: (new_c_world.y - nh * 0.5).round() as i32,
+            w: nw.round() as i32,
+            h: nh.round() as i32,
+        };
+    } else {
+        let p = if shift { snap_square(anchor, pt) } else { pt };
+        match k {
+            HandleKind::RectTL => {
+                x0 = p.x;
+                y0 = p.y;
+            }
+            HandleKind::RectTR => {
+                x1 = p.x;
+                y0 = p.y;
+            }
+            HandleKind::RectBL => {
+                x0 = p.x;
+                y1 = p.y;
+            }
+            HandleKind::RectBR => {
+                x1 = p.x;
+                y1 = p.y;
+            }
+            _ => {}
+        }
+        *rect = RectI::from_points(
+            x0.round() as i32,
+            y0.round() as i32,
+            x1.round() as i32,
+            y1.round() as i32,
+        );
+    }
+}
+
+fn box_hit_test(rect: RectI, angle: f32, pt: PointF, pad: f32, filled: bool) -> bool {
+    let lp = if angle.abs() >= 1e-4 {
+        rotate_point(pt, rect_center(rect), -angle)
+    } else {
+        pt
+    };
+    if filled {
+        return lp.x >= rect.x as f32 - pad * 0.4
+            && lp.x <= (rect.x + rect.w) as f32 + pad * 0.4
+            && lp.y >= rect.y as f32 - pad * 0.4
+            && lp.y <= (rect.y + rect.h) as f32 + pad * 0.4;
+    }
+    let x0 = rect.x as f32;
+    let y0 = rect.y as f32;
+    let x1 = (rect.x + rect.w) as f32;
+    let y1 = (rect.y + rect.h) as f32;
+    let p = pad * 1.15;
+    let inside_outer = lp.x >= x0 - p && lp.x <= x1 + p && lp.y >= y0 - p && lp.y <= y1 + p;
+    let inside_inner = lp.x > x0 + p && lp.x < x1 - p && lp.y > y0 + p && lp.y < y1 - p;
+    inside_outer && !inside_inner
+}
+
+fn point_in_triangle(p: PointF, a: PointF, b: PointF, c: PointF) -> bool {
+    let sign = |p1: PointF, p2: PointF, p3: PointF| {
+        (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y)
+    };
+    let d1 = sign(p, a, b);
+    let d2 = sign(p, b, c);
+    let d3 = sign(p, c, a);
+    let has_neg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0);
+    let has_pos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0);
+    !(has_neg && has_pos)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrokeSize {
     Thin,
@@ -299,16 +471,18 @@ pub enum ArrowStyle {
     Double,
     Dashed,
     Elbow,
+    Path,
 }
 
 impl ArrowStyle {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Sleek,
         Self::Curved,
         Self::Line,
         Self::Double,
         Self::Dashed,
         Self::Elbow,
+        Self::Path,
     ];
 
     pub fn next(self) -> Self {
@@ -318,7 +492,8 @@ impl ArrowStyle {
             Self::Line => Self::Double,
             Self::Double => Self::Dashed,
             Self::Dashed => Self::Elbow,
-            Self::Elbow => Self::Sleek,
+            Self::Elbow => Self::Path,
+            Self::Path => Self::Sleek,
         }
     }
 
@@ -330,21 +505,29 @@ impl ArrowStyle {
             Self::Double => "Double",
             Self::Dashed => "Dashed",
             Self::Elbow => "Elbow",
+            Self::Path => "Path",
         }
     }
 }
 
-/// 4 distinct shape styles for the Shape `[R]` tool (selectable via right-click popover or Settings).
+/// Distinct shape styles for the Shape `[R]` tool (selectable via right-click popover or Settings).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeStyle {
     Rect,
     Ellipse,
     DashedRect,
     FilledBox,
+    Triangle,
 }
 
 impl ShapeStyle {
-    pub const ALL: [Self; 4] = [Self::Rect, Self::Ellipse, Self::DashedRect, Self::FilledBox];
+    pub const ALL: [Self; 5] = [
+        Self::Rect,
+        Self::Ellipse,
+        Self::DashedRect,
+        Self::FilledBox,
+        Self::Triangle,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -352,6 +535,7 @@ impl ShapeStyle {
             Self::Ellipse => "Ellipse",
             Self::DashedRect => "Dashed",
             Self::FilledBox => "Filled",
+            Self::Triangle => "Triangle",
         }
     }
 }
@@ -661,7 +845,7 @@ fn goes_round(path: &[PointF], start: PointF, cur: PointF, min_side: f32) -> boo
     drag < bbox * 0.5 && area2.abs() * 0.5 > bbox * 0.38
 }
 
-fn points_bounds(points: &[PointF]) -> (f32, f32, f32, f32) {
+pub(crate) fn points_bounds(points: &[PointF]) -> (f32, f32, f32, f32) {
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for p in points {
         x0 = x0.min(p.x);
@@ -904,6 +1088,8 @@ pub enum HandleKind {
     RectTR,
     RectBL,
     RectBR,
+    Rotate,
+    Vertex(usize),
     DeleteBtn,
 }
 
@@ -918,17 +1104,33 @@ pub enum Annotation {
         thickness: f32,
         style: ArrowStyle,
     },
+    /// Multi-segment Zigzag / Path arrow (click points, double-click/Enter/right-click to finish)
+    Path {
+        points: Vec<PointF>,
+        color: Rgba,
+        thickness: f32,
+    },
     Rect {
         rect: RectI,
+        /// Rotation angle around rect center in radians (0.0 = axis-aligned)
+        angle: f32,
         color: Rgba,
         thickness: f32,
         style: ShapeStyle,
+    },
+    /// 3-vertex free triangle (ideal for chart wedges/triangles and angled callouts)
+    Triangle {
+        points: [PointF; 3],
+        color: Rgba,
+        thickness: f32,
     },
     /// Bluebeam / CAD-grade Revision Cloud (Khoanh mây) with crisp scalloped arcs (Box mode)
     Cloud {
         /// Lets a note point at this cloud (`Text::link`); 0 = never linked
         id: u32,
         rect: RectI,
+        /// Rotation angle around rect center in radians (0.0 = axis-aligned)
+        angle: f32,
         color: Rgba,
         thickness: f32,
         arc_size: CloudArcSize,
@@ -949,10 +1151,14 @@ pub enum Annotation {
     },
     Blur {
         rect: RectI,
+        /// Rotation angle around rect center in radians (0.0 = axis-aligned)
+        angle: f32,
         block_size: u32,
     },
     Highlight {
         rect: RectI,
+        /// Rotation angle around rect center in radians (0.0 = axis-aligned)
+        angle: f32,
         color: Rgba,
     },
     Pen {
@@ -1023,11 +1229,24 @@ impl Annotation {
                 let y1 = start.y.max(end.y).max(mid.y);
                 (x0, y0, (x1 - x0).max(12.0), (y1 - y0).max(12.0))
             }
-            Self::Rect { rect, .. }
-            | Self::Cloud { rect, .. }
-            | Self::Blur { rect, .. }
-            | Self::Highlight { rect, .. } => {
-                (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32)
+            Self::Rect { rect, angle, .. }
+            | Self::Cloud { rect, angle, .. }
+            | Self::Blur { rect, angle, .. }
+            | Self::Highlight { rect, angle, .. } => {
+                if angle.abs() < 1e-4 {
+                    (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32)
+                } else {
+                    let (x, y, w, h) = points_bounds(&rect_corners_rotated(*rect, *angle));
+                    (x, y, w.max(12.0), h.max(12.0))
+                }
+            }
+            Self::Path { points, .. } => {
+                let (x, y, w, h) = points_bounds(points);
+                (x, y, w.max(12.0), h.max(12.0))
+            }
+            Self::Triangle { points, .. } => {
+                let (x, y, w, h) = points_bounds(points);
+                (x, y, w.max(12.0), h.max(12.0))
             }
             Self::Step { pos, radius, .. } => {
                 (pos.x - radius, pos.y - radius, radius * 2.0, radius * 2.0)
@@ -1065,19 +1284,38 @@ impl Annotation {
                 ),
                 (HandleKind::ArrowEnd, *end),
             ],
-            Self::Rect { rect, .. }
-            | Self::Cloud { rect, .. }
-            | Self::Blur { rect, .. }
-            | Self::Highlight { rect, .. } => {
-                let x0 = rect.x as f32;
-                let y0 = rect.y as f32;
-                let x1 = (rect.x + rect.w) as f32;
-                let y1 = (rect.y + rect.h) as f32;
+            Self::Rect { rect, angle, .. }
+            | Self::Cloud { rect, angle, .. }
+            | Self::Blur { rect, angle, .. }
+            | Self::Highlight { rect, angle, .. } => {
+                let [tl, tr, bl, br] = rect_corners_rotated(*rect, *angle);
                 vec![
-                    (HandleKind::RectTL, PointF::new(x0, y0)),
-                    (HandleKind::RectTR, PointF::new(x1, y0)),
-                    (HandleKind::RectBL, PointF::new(x0, y1)),
-                    (HandleKind::RectBR, PointF::new(x1, y1)),
+                    (HandleKind::RectTL, tl),
+                    (HandleKind::RectTR, tr),
+                    (HandleKind::RectBL, bl),
+                    (HandleKind::RectBR, br),
+                    (HandleKind::Rotate, rect_rotate_handle_pos(*rect, *angle)),
+                ]
+            }
+            Self::Path { points, .. } => {
+                let (x, y, w, _) = self.bounds();
+                let mut hs: Vec<(HandleKind, PointF)> = points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (HandleKind::Vertex(i), *p))
+                    .collect();
+                hs.push((HandleKind::Rotate, PointF::new(x + w * 0.5, y - 28.0)));
+                hs.push((HandleKind::DeleteBtn, PointF::new(x + w + 12.0, y - 12.0)));
+                hs
+            }
+            Self::Triangle { points, .. } => {
+                let (x, y, w, _) = self.bounds();
+                vec![
+                    (HandleKind::Vertex(0), points[0]),
+                    (HandleKind::Vertex(1), points[1]),
+                    (HandleKind::Vertex(2), points[2]),
+                    (HandleKind::Rotate, PointF::new(x + w * 0.5, y - 28.0)),
+                    (HandleKind::DeleteBtn, PointF::new(x + w + 12.0, y - 12.0)),
                 ]
             }
             Self::Text { pos, pill_w, .. } => vec![(
@@ -1092,7 +1330,10 @@ impl Annotation {
             }
             Self::Pen { .. } => {
                 let (x, y, w, _) = self.bounds();
-                vec![(HandleKind::DeleteBtn, PointF::new(x + w, y))]
+                vec![
+                    (HandleKind::Rotate, PointF::new(x + w * 0.5, y - 28.0)),
+                    (HandleKind::DeleteBtn, PointF::new(x + w, y)),
+                ]
             }
             Self::CloudFreehand { .. } => {
                 let (x, y, w, h) = self.bounds();
@@ -1101,9 +1342,75 @@ impl Annotation {
                     (HandleKind::DeleteBtn, PointF::new(x + w, y)),
                     (HandleKind::RectBL, PointF::new(x, y + h)),
                     (HandleKind::RectBR, PointF::new(x + w, y + h)),
+                    (HandleKind::Rotate, PointF::new(x + w * 0.5, y - 28.0)),
                 ]
             }
         }
+    }
+
+    /// Connector stem `(base, knob)` for the rotation handle of any rotatable annotation.
+    pub fn rotate_handle_stem(&self) -> Option<(PointF, PointF)> {
+        match self {
+            Self::Rect { rect, angle, .. }
+            | Self::Cloud { rect, angle, .. }
+            | Self::Blur { rect, angle, .. }
+            | Self::Highlight { rect, angle, .. } => {
+                let c = rect_center(*rect);
+                let top_mid = if angle.abs() < 1e-4 {
+                    PointF::new(c.x, rect.y as f32)
+                } else {
+                    rotate_point(PointF::new(c.x, rect.y as f32), c, *angle)
+                };
+                Some((top_mid, rect_rotate_handle_pos(*rect, *angle)))
+            }
+            Self::Triangle { .. }
+            | Self::Path { .. }
+            | Self::CloudFreehand { .. }
+            | Self::Pen { .. } => {
+                let (x, y, w, _) = self.bounds();
+                Some((
+                    PointF::new(x + w * 0.5, y),
+                    PointF::new(x + w * 0.5, y - 28.0),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// True for shapes whose rotation is applied directly to world-space vertices.
+    pub fn is_point_rotatable(&self) -> bool {
+        matches!(
+            self,
+            Self::Triangle { .. }
+                | Self::Path { .. }
+                | Self::CloudFreehand { .. }
+                | Self::Pen { .. }
+        )
+    }
+
+    /// Return a copy rotated around `center` by `delta` radians.
+    pub fn rotated_by(&self, center: PointF, delta: f32) -> Self {
+        let mut out = self.clone();
+        match &mut out {
+            Self::Rect { angle, .. }
+            | Self::Cloud { angle, .. }
+            | Self::Blur { angle, .. }
+            | Self::Highlight { angle, .. } => *angle += delta,
+            Self::Triangle { points, .. } => {
+                for p in points.iter_mut() {
+                    *p = rotate_point(*p, center, delta);
+                }
+            }
+            Self::Path { points, .. }
+            | Self::CloudFreehand { points, .. }
+            | Self::Pen { points, .. } => {
+                for p in points.iter_mut() {
+                    *p = rotate_point(*p, center, delta);
+                }
+            }
+            _ => {}
+        }
+        out
     }
 
     pub fn hit_test_handle(&self, pt: PointF, rad: f32) -> Option<HandleKind> {
@@ -1191,54 +1498,45 @@ impl Annotation {
                 }
             }
             (
-                Self::Rect { rect, .. }
-                | Self::Cloud { rect, .. }
-                | Self::Blur { rect, .. }
-                | Self::Highlight { rect, .. },
+                Self::Rect { rect, angle, .. }
+                | Self::Cloud { rect, angle, .. }
+                | Self::Blur { rect, angle, .. }
+                | Self::Highlight { rect, angle, .. },
+                HandleKind::Rotate,
+            ) => {
+                let c = rect_center(*rect);
+                let raw = (pt.y - c.y).atan2(pt.x - c.x) + std::f32::consts::FRAC_PI_2;
+                *angle = snap_rotation_angle(raw, shift);
+            }
+            (Self::Path { points, .. }, HandleKind::Vertex(i)) => {
+                if i < points.len() {
+                    points[i] = if shift && i > 0 {
+                        snap_angle_45(points[i - 1], pt)
+                    } else {
+                        pt
+                    };
+                }
+            }
+            (Self::Triangle { points, .. }, HandleKind::Vertex(i)) => {
+                if i < 3 {
+                    points[i] = if shift {
+                        snap_angle_45(points[(i + 2) % 3], pt)
+                    } else {
+                        pt
+                    };
+                }
+            }
+            (
+                Self::Rect { rect, angle, .. }
+                | Self::Cloud { rect, angle, .. }
+                | Self::Blur { rect, angle, .. }
+                | Self::Highlight { rect, angle, .. },
                 k @ (HandleKind::RectTL
                 | HandleKind::RectTR
                 | HandleKind::RectBL
                 | HandleKind::RectBR),
             ) => {
-                let (mut x0, mut y0, mut x1, mut y1) = (
-                    rect.x as f32,
-                    rect.y as f32,
-                    (rect.x + rect.w) as f32,
-                    (rect.y + rect.h) as f32,
-                );
-                let anchor = match k {
-                    HandleKind::RectTL => PointF::new(x1, y1),
-                    HandleKind::RectTR => PointF::new(x0, y1),
-                    HandleKind::RectBL => PointF::new(x1, y0),
-                    HandleKind::RectBR => PointF::new(x0, y0),
-                    _ => PointF::new(x0, y0),
-                };
-                let p = if shift { snap_square(anchor, pt) } else { pt };
-                match k {
-                    HandleKind::RectTL => {
-                        x0 = p.x;
-                        y0 = p.y;
-                    }
-                    HandleKind::RectTR => {
-                        x1 = p.x;
-                        y0 = p.y;
-                    }
-                    HandleKind::RectBL => {
-                        x0 = p.x;
-                        y1 = p.y;
-                    }
-                    HandleKind::RectBR => {
-                        x1 = p.x;
-                        y1 = p.y;
-                    }
-                    _ => {}
-                }
-                *rect = RectI::from_points(
-                    x0.round() as i32,
-                    y0.round() as i32,
-                    x1.round() as i32,
-                    y1.round() as i32,
-                );
+                drag_rotated_box_corner(rect, *angle, k, pt, shift);
             }
             _ => {}
         }
@@ -1276,31 +1574,24 @@ impl Annotation {
             }
             Self::Step { pos, radius, .. } => pos.dist(pt) <= radius + pad * 0.6,
             Self::Rect {
-                rect,
-                style: ShapeStyle::FilledBox,
-                ..
-            } => {
-                pt.x >= rect.x as f32 - pad * 0.4
-                    && pt.x <= (rect.x + rect.w) as f32 + pad * 0.4
-                    && pt.y >= rect.y as f32 - pad * 0.4
-                    && pt.y <= (rect.y + rect.h) as f32 + pad * 0.4
+                rect, angle, style, ..
+            } => box_hit_test(*rect, *angle, pt, pad, *style == ShapeStyle::FilledBox),
+            Self::Cloud { rect, angle, .. } => box_hit_test(*rect, *angle, pt, pad, false),
+            Self::Path { points, .. } => {
+                let tol = pad.max(14.0);
+                points
+                    .windows(2)
+                    .any(|w| dist_to_segment(pt, w[0], w[1]) <= tol)
             }
-            Self::Rect { rect, .. } | Self::Cloud { rect, .. } => {
-                let x0 = rect.x as f32;
-                let y0 = rect.y as f32;
-                let x1 = (rect.x + rect.w) as f32;
-                let y1 = (rect.y + rect.h) as f32;
-                let p = pad * 1.15;
-                let inside_outer =
-                    pt.x >= x0 - p && pt.x <= x1 + p && pt.y >= y0 - p && pt.y <= y1 + p;
-                let inside_inner = pt.x > x0 + p && pt.x < x1 - p && pt.y > y0 + p && pt.y < y1 - p;
-                inside_outer && !inside_inner
+            Self::Triangle { points, .. } => {
+                let tol = pad.max(12.0);
+                point_in_triangle(pt, points[0], points[1], points[2])
+                    || dist_to_segment(pt, points[0], points[1]) <= tol
+                    || dist_to_segment(pt, points[1], points[2]) <= tol
+                    || dist_to_segment(pt, points[2], points[0]) <= tol
             }
-            Self::Blur { rect, .. } | Self::Highlight { rect, .. } => {
-                pt.x >= rect.x as f32 - pad * 0.4
-                    && pt.x <= (rect.x + rect.w) as f32 + pad * 0.4
-                    && pt.y >= rect.y as f32 - pad * 0.4
-                    && pt.y <= (rect.y + rect.h) as f32 + pad * 0.4
+            Self::Blur { rect, angle, .. } | Self::Highlight { rect, angle, .. } => {
+                box_hit_test(*rect, *angle, pt, pad, true)
             }
             Self::CloudFreehand { points, .. } => {
                 let tol = pad.max(16.0);
@@ -1354,7 +1645,15 @@ impl Annotation {
                 pos.x += dx;
                 pos.y += dy;
             }
-            Self::Pen { points, .. } | Self::CloudFreehand { points, .. } => {
+            Self::Pen { points, .. }
+            | Self::CloudFreehand { points, .. }
+            | Self::Path { points, .. } => {
+                for p in points {
+                    p.x += dx;
+                    p.y += dy;
+                }
+            }
+            Self::Triangle { points, .. } => {
                 for p in points {
                     p.x += dx;
                     p.y += dy;
@@ -1373,7 +1672,9 @@ impl Annotation {
     pub fn set_color(&mut self, new_col: Rgba) -> bool {
         match self {
             Self::Arrow { color, .. }
+            | Self::Path { color, .. }
             | Self::Rect { color, .. }
+            | Self::Triangle { color, .. }
             | Self::Cloud { color, .. }
             | Self::CloudFreehand { color, .. }
             | Self::Step { color, .. }
@@ -1463,36 +1764,53 @@ impl Document {
         }
         let (color, thickness, arc, target) = match cloud {
             Annotation::Cloud {
+                rect,
+                angle,
                 color,
                 thickness,
                 arc_size,
                 ..
             } => {
-                let t = PointF::new(
-                    center.x.clamp(cx + cw * 0.2, cx + cw * 0.8),
-                    center.y.clamp(cy + ch * 0.2, cy + ch * 0.8),
-                );
-                // Leave through the side that faces the note.
-                let t = if dy >= dx {
-                    PointF::new(
-                        t.x,
-                        if center.y > cy + ch * 0.5 {
-                            cy + ch
-                        } else {
-                            cy
-                        },
-                    )
+                let (rx, ry, rw, rh) = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
+                let rc = rect_center(*rect);
+                let t = if angle.abs() < 1e-4 {
+                    let t = PointF::new(
+                        center.x.clamp(rx + rw * 0.2, rx + rw * 0.8),
+                        center.y.clamp(ry + rh * 0.2, ry + rh * 0.8),
+                    );
+                    if dy >= dx {
+                        PointF::new(
+                            t.x,
+                            if center.y > ry + rh * 0.5 {
+                                ry + rh
+                            } else {
+                                ry
+                            },
+                        )
+                    } else {
+                        PointF::new(
+                            if center.x > rx + rw * 0.5 {
+                                rx + rw
+                            } else {
+                                rx
+                            },
+                            t.y,
+                        )
+                    }
                 } else {
-                    PointF::new(
-                        if center.x > cx + cw * 0.5 {
-                            cx + cw
-                        } else {
-                            cx
-                        },
-                        t.y,
-                    )
+                    let lc = rotate_point(center, rc, -*angle);
+                    let tx = lc.x.clamp(rx + rw * 0.2, rx + rw * 0.8);
+                    let ty = lc.y.clamp(ry + rh * 0.2, ry + rh * 0.8);
+                    let ldx = (rx - lc.x).max(lc.x - (rx + rw));
+                    let ldy = (ry - lc.y).max(lc.y - (ry + rh));
+                    let lt = if ldy >= ldx {
+                        PointF::new(tx, if lc.y > ry + rh * 0.5 { ry + rh } else { ry })
+                    } else {
+                        PointF::new(if lc.x > rx + rw * 0.5 { rx + rw } else { rx }, ty)
+                    };
+                    rotate_point(lt, rc, *angle)
                 };
-                (*color, *thickness, arc_size.arc_px(k, cw, ch), t)
+                (*color, *thickness, arc_size.arc_px(k, rw, rh), t)
             }
             Annotation::CloudFreehand {
                 points,

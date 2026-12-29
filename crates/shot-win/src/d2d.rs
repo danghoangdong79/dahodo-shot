@@ -1206,6 +1206,19 @@ impl D2dRenderer {
             &self.round_stroke
         };
 
+        if style == ShapeStyle::Triangle {
+            self.draw_live_triangle(
+                &[
+                    PointF::new(x + w * 0.5, y),
+                    PointF::new(x + w, y + h),
+                    PointF::new(x, y + h),
+                ],
+                col,
+                stroke_w,
+                edge,
+            );
+            return;
+        }
         if style == ShapeStyle::Ellipse {
             let el = D2D1_ELLIPSE {
                 point: D2D_POINT_2F {
@@ -1321,6 +1334,172 @@ impl D2dRenderer {
                 );
                 self.stroke_rounded_rect(rx, ry, rw, rh, 3.5 * scale, col, sw);
             }
+            ShapeStyle::Triangle => unsafe {
+                if let Ok(geo) = self.factory.CreatePathGeometry()
+                    && let Ok(sink) = geo.Open()
+                {
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: rx + rw * 0.5,
+                            y: ry,
+                        },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    sink.AddLine(D2D_POINT_2F {
+                        x: rx + rw,
+                        y: ry + rh,
+                    });
+                    sink.AddLine(D2D_POINT_2F { x: rx, y: ry + rh });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    b.SetColor(
+                        &D2dColor {
+                            r: col.r,
+                            g: col.g,
+                            b: col.b,
+                            a: col.a * 0.25,
+                        }
+                        .raw(),
+                    );
+                    rt.FillGeometry(&geo, b, None);
+                    b.SetColor(&col.raw());
+                    rt.DrawGeometry(&geo, b, sw, Some(&self.round_stroke));
+                }
+            },
+        }
+    }
+
+    /// GPU-accelerated live Zigzag / Path arrow preview with rubber-band tip.
+    pub fn draw_live_path(&self, pts: &[PointF], col: Rgba, thickness: f32, edge: Edge) {
+        if pts.len() < 2 {
+            return;
+        }
+        let (Some(rt), Some(b)) = (&self.rt, &self.brush) else {
+            return;
+        };
+        let sw = thickness.max(2.6);
+        let end = pts[pts.len() - 1];
+        let prev = pts[pts.len() - 2];
+        let dx = end.x - prev.x;
+        let dy = end.y - prev.y;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let (ux, uy) = (dx / len, dy / len);
+        let head_len = (sw * 4.2).max(14.0).min(len * 0.65);
+        let head_w = head_len * 0.56;
+        let shaft_end = PointF::new(
+            end.x - ux * (head_len * 0.72),
+            end.y - uy * (head_len * 0.72),
+        );
+
+        unsafe {
+            let Ok(geo) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: pts[0].x,
+                        y: pts[0].y,
+                    },
+                    D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                for p in &pts[1..pts.len() - 1] {
+                    sink.AddLine(D2D_POINT_2F { x: p.x, y: p.y });
+                }
+                let tip_end = if len > 4.0 { shaft_end } else { end };
+                sink.AddLine(D2D_POINT_2F {
+                    x: tip_end.x,
+                    y: tip_end.y,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+            }
+            if let Some((_dy, extra, tint)) = underlay_of(edge) {
+                b.SetColor(&tint.raw());
+                rt.DrawGeometry(&geo, b, sw + extra, Some(&self.round_stroke));
+            }
+            b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+            rt.DrawGeometry(&geo, b, sw, Some(&self.round_stroke));
+
+            if len >= 4.0 {
+                let (px, py) = (-uy, ux);
+                let wing = PointF::new(end.x - ux * head_len, end.y - uy * head_len);
+                let notch = PointF::new(
+                    end.x - ux * (head_len * 0.72),
+                    end.y - uy * (head_len * 0.72),
+                );
+                if let Ok(hgeo) = self.factory.CreatePathGeometry()
+                    && let Ok(hsink) = hgeo.Open()
+                {
+                    hsink.BeginFigure(
+                        D2D_POINT_2F { x: end.x, y: end.y },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    hsink.AddLine(D2D_POINT_2F {
+                        x: wing.x + px * head_w,
+                        y: wing.y + py * head_w,
+                    });
+                    hsink.AddLine(D2D_POINT_2F {
+                        x: notch.x,
+                        y: notch.y,
+                    });
+                    hsink.AddLine(D2D_POINT_2F {
+                        x: wing.x - px * head_w,
+                        y: wing.y - py * head_w,
+                    });
+                    hsink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = hsink.Close();
+                    b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+                    rt.FillGeometry(&hgeo, b, None);
+                }
+            }
+        }
+    }
+
+    /// GPU-accelerated live 3-point Triangle preview.
+    pub fn draw_live_triangle(&self, pts: &[PointF], col: Rgba, thickness: f32, edge: Edge) {
+        if pts.len() < 2 {
+            return;
+        }
+        let (Some(rt), Some(b)) = (&self.rt, &self.brush) else {
+            return;
+        };
+        let sw = thickness.max(2.2);
+        if pts.len() == 2 {
+            self.draw_line(pts[0], pts[1], D2dColor::from_shot(col, 1.0), sw);
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: pts[0].x,
+                        y: pts[0].y,
+                    },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                sink.AddLine(D2D_POINT_2F {
+                    x: pts[1].x,
+                    y: pts[1].y,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: pts[2].x,
+                    y: pts[2].y,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+            }
+            if let Some((_dy, extra, tint)) = underlay_of(edge) {
+                b.SetColor(&tint.raw());
+                rt.DrawGeometry(&geo, b, sw + extra, Some(&self.round_stroke));
+            }
+            b.SetColor(&D2dColor::from_shot(col, 0.17).raw());
+            rt.FillGeometry(&geo, b, None);
+            b.SetColor(&D2dColor::from_shot(col, 1.0).raw());
+            rt.DrawGeometry(&geo, b, sw, Some(&self.round_stroke));
         }
     }
 
@@ -1944,6 +2123,17 @@ impl D2dRenderer {
                 self.draw_line(PointF::new(cx, y_top), PointF::new(cx, y_bot), col, sw);
                 self.draw_line(PointF::new(cx, y_bot), PointF::new(x1, y_bot), col, sw);
                 draw_tip_right(x1, y_bot);
+            }
+            ArrowStyle::Path => {
+                let p0 = PointF::new(x0, y_bot);
+                let p1 = PointF::new(x0 + (x1 - x0) * 0.32, y_top + (y_bot - y_top) * 0.20);
+                let p2 = PointF::new(x0 + (x1 - x0) * 0.62, y_top + (y_bot - y_top) * 0.78);
+                let p3 = PointF::new(x1, y_top);
+                self.draw_line(p0, p1, col, sw);
+                self.draw_line(p1, p2, col, sw);
+                self.draw_line(p2, p3, col, sw);
+                self.draw_line(PointF::new(p3.x - ah * 1.1, p3.y + ah * 0.15), p3, col, sw);
+                self.draw_line(PointF::new(p3.x - ah * 0.15, p3.y + ah * 1.1), p3, col, sw);
             }
         }
     }

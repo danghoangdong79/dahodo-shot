@@ -11,7 +11,8 @@ use shot_core::{
     Annotation, AppSettings, ArrowStyle, BackdropCache, CloudArcSize, CloudMode, CloudShape,
     Document, Edge, HandleKind, ImageBuf, PointF, RectI, Rgba, SensitiveKind, ShapeStyle,
     TextNoteStyle, ToolKind, default_arrow_ctrl, note_radius, read_cloud_gesture,
-    render_final_cached, save_png, smooth_polyline, snap_angle_45, snap_square,
+    rect_rotate_handle_pos, render_final_cached, rotate_point, save_png, smooth_polyline,
+    snap_angle_45, snap_rotation_angle, snap_square,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -200,6 +201,15 @@ struct InlineContext {
     mon_bounds: (f32, f32, f32, f32),
 }
 
+struct RotateDrag {
+    orig_ann: Annotation,
+    center: PointF,
+    orig_top_mid: PointF,
+    orig_knob: PointF,
+    start_angle: f32,
+    cur_delta: f32,
+}
+
 struct EditorState {
     d2d: D2dRenderer,
     settings: AppSettings,
@@ -211,6 +221,8 @@ struct EditorState {
     selected_idx: Option<usize>,
     /// Active dragged handle on selected_idx
     active_handle: Option<HandleKind>,
+    /// Snapshot for drift-free rotation of point-based shapes (`Triangle`, `Path`, `CloudFreehand`, `Pen`)
+    rotate_drag: Option<RotateDrag>,
     /// True while dragging selected annotation body to reposition
     moving_selected: bool,
     move_last_src: PointF,
@@ -222,6 +234,10 @@ struct EditorState {
     pen_points: Vec<PointF>,
     pen_smoothed: bool,
     pen_smooth_pos: PointF,
+    /// Active multi-click polygon/zigzag points (`ArrowStyle::Path` or `ShapeStyle::Triangle`)
+    poly_points: Vec<PointF>,
+    poly_cursor: PointF,
+    poly_just_finished_at: Option<std::time::Instant>,
     typing: Option<TypingState>,
     backdrop_cache: Option<BackdropCache>,
     cached_final: Option<ImageBuf>,
@@ -313,6 +329,7 @@ impl EditorState {
             color_idx,
             selected_idx: None,
             active_handle: None,
+            rotate_drag: None,
             moving_selected: false,
             move_last_src: PointF::new(0.0, 0.0),
             edit_snapshot_taken: false,
@@ -322,6 +339,9 @@ impl EditorState {
             pen_points: Vec::new(),
             pen_smoothed: false,
             pen_smooth_pos: PointF::new(0.0, 0.0),
+            poly_points: Vec::new(),
+            poly_cursor: PointF::new(0.0, 0.0),
+            poly_just_finished_at: None,
             typing: None,
             backdrop_cache: None,
             cached_final: None,
@@ -951,10 +971,92 @@ impl EditorState {
         }
     }
 
+    fn is_path_mode(&self) -> bool {
+        self.tool == ToolKind::Arrow && self.settings.arrow_style == ArrowStyle::Path
+    }
+
+    fn is_triangle_mode(&self) -> bool {
+        self.tool == ToolKind::Rect && self.settings.shape_style == ShapeStyle::Triangle
+    }
+
+    fn is_poly_mode(&self) -> bool {
+        self.is_path_mode() || self.is_triangle_mode()
+    }
+
+    fn finish_poly(&mut self, hwnd: HWND) {
+        if self.poly_points.is_empty() {
+            return;
+        }
+        let pts = std::mem::take(&mut self.poly_points);
+        let ann = if self.is_path_mode() && pts.len() >= 2 {
+            Some(Annotation::Path {
+                points: pts,
+                color: self.current_color(),
+                thickness: self.base_stroke_px(),
+            })
+        } else if self.is_triangle_mode() && pts.len() >= 3 {
+            Some(Annotation::Triangle {
+                points: [pts[0], pts[1], pts[2]],
+                color: self.current_color(),
+                thickness: self.base_stroke_px() * 0.78,
+            })
+        } else {
+            None
+        };
+        if let Some(a) = ann {
+            self.doc.push(a);
+            self.selected_idx = Some(self.doc.annotations.len().saturating_sub(1));
+            self.status_msg = None;
+            self.invalidate_doc();
+            self.poly_just_finished_at = Some(std::time::Instant::now());
+        }
+        self.request_repaint(hwnd);
+    }
+
+    fn cancel_poly(&mut self, hwnd: HWND) {
+        if !self.poly_points.is_empty() {
+            self.poly_points.clear();
+            self.request_repaint(hwnd);
+        }
+    }
+
+    fn draw_live_poly_gpu(&self) {
+        if self.poly_points.is_empty() {
+            return;
+        }
+        let mut pts: Vec<PointF> = self
+            .poly_points
+            .iter()
+            .map(|&p| self.source_to_window(p))
+            .collect();
+        let wc = self.source_to_window(self.poly_cursor);
+        if pts.last().is_none_or(|p| p.dist(wc) >= 2.0) {
+            pts.push(wc);
+        }
+        let col = self.current_color();
+        let thick = (self.base_stroke_px() * self.canvas_ratio).max(1.6);
+        let edge = Edge::Shadow(self.doc.mark_scale * self.canvas_ratio);
+        if self.is_triangle_mode() {
+            self.d2d.draw_live_triangle(&pts, col, thick * 0.78, edge);
+        } else {
+            self.d2d.draw_live_path(&pts, col, thick, edge);
+        }
+        let accent = self.settings.accent.rgba();
+        for &p in &self.poly_points {
+            let wp = self.source_to_window(p);
+            self.d2d
+                .draw_handle(wp.x, wp.y, self.scale * 0.8, Some(accent), false);
+        }
+    }
+
     fn apply_arrow_style(&mut self, hwnd: HWND, new_style: ArrowStyle) {
+        if self.settings.arrow_style != new_style && !self.poly_points.is_empty() {
+            self.cancel_poly(hwnd);
+        }
         self.settings.arrow_style = new_style;
         self.settings.save();
-        if let Some(idx) = self.selected_idx
+        if new_style != ArrowStyle::Path
+            && let Some(idx) = self.selected_idx
             && let Some(Annotation::Arrow {
                 start,
                 end,
@@ -979,9 +1081,13 @@ impl EditorState {
     }
 
     fn apply_shape_style(&mut self, hwnd: HWND, new_style: ShapeStyle) {
+        if self.settings.shape_style != new_style && !self.poly_points.is_empty() {
+            self.cancel_poly(hwnd);
+        }
         self.settings.shape_style = new_style;
         self.settings.save();
-        if let Some(idx) = self.selected_idx
+        if new_style != ShapeStyle::Triangle
+            && let Some(idx) = self.selected_idx
             && let Some(Annotation::Rect { style, .. }) = self.doc.annotations.get_mut(idx)
         {
             *style = new_style;
@@ -1129,6 +1235,7 @@ impl EditorState {
                     self.drag_cur.x as i32,
                     self.drag_cur.y as i32,
                 ),
+                angle: 0.0,
                 color: self.current_color(),
                 thickness: thick * 0.78,
                 style: self.settings.shape_style,
@@ -1142,6 +1249,7 @@ impl EditorState {
                     CloudShape::Box(rect) => Annotation::Cloud {
                         id,
                         rect,
+                        angle: 0.0,
                         color,
                         thickness,
                         arc_size,
@@ -1177,6 +1285,7 @@ impl EditorState {
                     self.drag_cur.x as i32,
                     self.drag_cur.y as i32,
                 ),
+                angle: 0.0,
                 block_size: 16,
             }),
             ToolKind::Highlight => Some(Annotation::Highlight {
@@ -1186,6 +1295,7 @@ impl EditorState {
                     self.drag_cur.x as i32,
                     self.drag_cur.y as i32,
                 ),
+                angle: 0.0,
                 color: self.current_color(),
             }),
             ToolKind::Step | ToolKind::Text => None,
@@ -1291,6 +1401,9 @@ impl EditorState {
             } else {
                 self.draw_live_drag_gpu();
             }
+        }
+        if !self.poly_points.is_empty() {
+            self.draw_live_poly_gpu();
         }
 
         // 3. Live inline typing preview (real translucent frosted pill preview)
@@ -1436,6 +1549,9 @@ impl EditorState {
         if active_rh.is_none() {
             if self.drawing {
                 self.draw_live_drag_gpu();
+            }
+            if !self.poly_points.is_empty() {
+                self.draw_live_poly_gpu();
             }
             if self.typing.is_some() {
                 self.draw_live_typing_gpu();
@@ -2076,6 +2192,15 @@ impl EditorState {
         let pen_smooth_live = self.drawing && self.tool == ToolKind::Pen && self.pen_smoothed;
         let msg = if let Some(ref ts) = self.typing {
             Some(self.typing_hint(ts))
+        } else if !self.poly_points.is_empty() {
+            Some(
+                if self.is_triangle_mode() {
+                    tr.hud_triangle_draw
+                } else {
+                    tr.hud_path_draw
+                }
+                .to_string(),
+            )
         } else if let Some(busy) = self.busy_task {
             Some(busy.to_string())
         } else if pen_smooth_live {
@@ -2462,8 +2587,33 @@ impl EditorState {
             );
         }
 
-        // Draw every interactive control handle (Arrow endpoints + bend midpoint, Rect corners, Delete ×)
+        // Draw stem connecting edge midpoint to the Rotate knob for all rotatable annotations
+        let stem = if let Some(ref rd) = self.rotate_drag {
+            Some((
+                rotate_point(rd.orig_top_mid, rd.center, rd.cur_delta),
+                rotate_point(rd.orig_knob, rd.center, rd.cur_delta),
+            ))
+        } else {
+            ann.rotate_handle_stem()
+        };
+        if let Some((stem_base, stem_knob)) = stem {
+            self.d2d.draw_line(
+                self.source_to_window(stem_base),
+                self.source_to_window(stem_knob),
+                D2dColor::from_shot(accent, 0.72),
+                1.3 * s,
+            );
+        }
+
+        // Draw every interactive control handle (Arrow endpoints + bend midpoint, corners/rotate, vertices, Delete ×)
         for (kind, src_pt) in ann.handles() {
+            let src_pt = if kind == HandleKind::Rotate
+                && let Some(ref rd) = self.rotate_drag
+            {
+                rotate_point(rd.orig_knob, rd.center, rd.cur_delta)
+            } else {
+                src_pt
+            };
             let wp = self.source_to_window(src_pt);
             let hovered = self.hover_handle == Some(kind) || self.active_handle == Some(kind);
             if kind == HandleKind::DeleteBtn {
@@ -2482,7 +2632,10 @@ impl EditorState {
                     D2dColor::rgba(255, 255, 255, 0.98),
                 );
             } else {
-                let mid_accent = if kind == HandleKind::ArrowMid {
+                let mid_accent = if matches!(
+                    kind,
+                    HandleKind::ArrowMid | HandleKind::Rotate | HandleKind::Vertex(_)
+                ) {
                     Some(accent)
                 } else {
                     None
@@ -3044,8 +3197,14 @@ impl EditorState {
         let rad = ph * 0.5;
 
         let pw = match pop.kind {
-            PopupKind::Arrow => pad * 2.0 + tw * 6.0 + gap * 5.0,
-            PopupKind::Shape => pad * 2.0 + tw * 4.0 + gap * 3.0,
+            PopupKind::Arrow => {
+                let n = ArrowStyle::ALL.len() as f32;
+                pad * 2.0 + tw * n + gap * (n - 1.0)
+            }
+            PopupKind::Shape => {
+                let n = ShapeStyle::ALL.len() as f32;
+                pad * 2.0 + tw * n + gap * (n - 1.0)
+            }
             PopupKind::Cloud => pad * 2.0 + tw * 7.0 + gap * 4.0 + 26.0 * s,
             PopupKind::Text => pad * 2.0 + tw * 9.0 + gap * 7.0 + 13.0 * s,
             PopupKind::Privacy => pad * 2.0 + tw * 2.0 + gap,
@@ -3589,6 +3748,12 @@ impl EditorState {
         let pen_smooth_live = self.drawing && self.tool == ToolKind::Pen && self.pen_smoothed;
         let left_txt = if let Some(ref ts) = self.typing {
             self.typing_hint(ts)
+        } else if !self.poly_points.is_empty() {
+            if self.is_triangle_mode() {
+                tr.hud_triangle_draw.to_string()
+            } else {
+                tr.hud_path_draw.to_string()
+            }
         } else if let Some(busy) = self.busy_task {
             busy.to_string()
         } else if pen_smooth_live {
@@ -3704,6 +3869,9 @@ impl EditorState {
         if self.wait_for_redact(hwnd, ExportKind::Copy) {
             return;
         }
+        if !self.poly_points.is_empty() {
+            self.finish_poly(hwnd);
+        }
         self.commit_typing(hwnd);
         let final_img = self.render_export_image();
         match copy_image_to_clipboard(&final_img) {
@@ -3726,6 +3894,9 @@ impl EditorState {
         if self.wait_for_redact(hwnd, ExportKind::Pin) {
             return;
         }
+        if !self.poly_points.is_empty() {
+            self.finish_poly(hwnd);
+        }
         self.commit_typing(hwnd);
         let img = self.render_export_image();
         let _ = copy_image_to_clipboard(&img);
@@ -3740,6 +3911,9 @@ impl EditorState {
     fn do_save(&mut self, hwnd: HWND) {
         if self.wait_for_redact(hwnd, ExportKind::Save) {
             return;
+        }
+        if !self.poly_points.is_empty() {
+            self.finish_poly(hwnd);
         }
         self.commit_typing(hwnd);
         let final_img = self.render_export_image();
@@ -3766,6 +3940,9 @@ impl EditorState {
     fn do_save_as(&mut self, hwnd: HWND) {
         if self.wait_for_redact(hwnd, ExportKind::SaveAs) {
             return;
+        }
+        if !self.poly_points.is_empty() {
+            self.finish_poly(hwnd);
         }
         self.commit_typing(hwnd);
         let final_img = self.render_export_image();
@@ -3855,6 +4032,7 @@ impl EditorState {
                 let n = hits.len();
                 let masks = hits.into_iter().map(|(_, rect)| Annotation::Blur {
                     rect,
+                    angle: 0.0,
                     block_size: 15,
                 });
                 self.doc.push_batch(masks.collect());
@@ -4241,6 +4419,7 @@ unsafe extern "system" fn editor_wndproc(
                         match h {
                             HandleKind::RectTL | HandleKind::RectBR => IDC_SIZENWSE,
                             HandleKind::RectTR | HandleKind::RectBL => IDC_SIZENESW,
+                            HandleKind::Rotate => IDC_HAND,
                             _ => IDC_SIZEALL,
                         }
                     } else if st.moving_selected || (!st.crop_mode && st.hover_on_note) {
@@ -4312,8 +4491,13 @@ unsafe extern "system" fn editor_wndproc(
                         inl.preview_region = None;
                         changed = true;
                     }
-                    if st.active_handle.is_some() || st.moving_selected || st.drawing {
+                    if st.active_handle.is_some()
+                        || st.rotate_drag.is_some()
+                        || st.moving_selected
+                        || st.drawing
+                    {
                         st.active_handle = None;
+                        st.rotate_drag = None;
                         st.moving_selected = false;
                         st.drawing = false;
                         st.edit_snapshot_taken = false;
@@ -4373,6 +4557,18 @@ unsafe extern "system" fn editor_wndproc(
 
                 // An offered cloud note that is still empty must not swallow copy, undo or delete.
                 if st.offer_pending() {
+                    if !st.poly_points.is_empty() {
+                        if vk == VK_ESCAPE as u32 {
+                            st.cancel_poly(hwnd);
+                        } else if vk == VK_RETURN as u32 {
+                            st.finish_poly(hwnd);
+                        } else if vk == VK_BACK as u32 {
+                            st.poly_points.pop();
+                            st.request_repaint(hwnd);
+                        }
+                        return 0;
+                    }
+
                     let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
                     let leave = (ctrl && matches!(vk, 0x43 | 0x53 | 0x59 | 0x5A))
                         || (vk == VK_RETURN as u32 && !shift)
@@ -4396,6 +4592,18 @@ unsafe extern "system" fn editor_wndproc(
                         } else {
                             st.commit_typing(hwnd);
                         }
+                    }
+                    return 0;
+                }
+
+                if !st.poly_points.is_empty() {
+                    if vk == VK_ESCAPE as u32 {
+                        st.cancel_poly(hwnd);
+                    } else if vk == VK_RETURN as u32 {
+                        st.finish_poly(hwnd);
+                    } else if vk == VK_BACK as u32 {
+                        st.poly_points.pop();
+                        st.request_repaint(hwnd);
                     }
                     return 0;
                 }
@@ -4528,6 +4736,20 @@ unsafe extern "system" fn editor_wndproc(
                     return 0;
                 }
 
+                // 0b. Live multi-click Path / Triangle rubber-band preview
+                if !st.poly_points.is_empty() {
+                    if let Some(pt) = st.window_to_source(mx, my) {
+                        let last = *st.poly_points.last().unwrap();
+                        st.poly_cursor = if is_shift_down() {
+                            snap_angle_45(last, pt)
+                        } else {
+                            pt
+                        };
+                        st.request_repaint(hwnd);
+                    }
+                    return 0;
+                }
+
                 // 1. Active Handle Drag (bend arrow curve / re-aim arrow / resize frame corners)
                 if let (Some(idx), Some(hkind)) = (st.selected_idx, st.active_handle) {
                     if let Some(pt) = st.window_to_source(mx, my) {
@@ -4536,7 +4758,17 @@ unsafe extern "system" fn editor_wndproc(
                             st.edit_snapshot_taken = true;
                         }
                         if let Some(ann) = st.doc.annotations.get_mut(idx) {
-                            ann.drag_handle(hkind, pt, is_shift_down());
+                            if hkind == HandleKind::Rotate
+                                && let Some(ref mut rd) = st.rotate_drag
+                            {
+                                let raw_delta =
+                                    (pt.y - rd.center.y).atan2(pt.x - rd.center.x) - rd.start_angle;
+                                let delta = snap_rotation_angle(raw_delta, is_shift_down());
+                                rd.cur_delta = delta;
+                                *ann = rd.orig_ann.rotated_by(rd.center, delta);
+                            } else {
+                                ann.drag_handle(hkind, pt, is_shift_down());
+                            }
                             st.invalidate_doc();
                             st.request_repaint(hwnd);
                         }
@@ -4697,6 +4929,16 @@ unsafe extern "system" fn editor_wndproc(
                 0
             }
             WM_LBUTTONDBLCLK => {
+                if !st.poly_points.is_empty() {
+                    st.finish_poly(hwnd);
+                    return 0;
+                }
+                if st
+                    .poly_just_finished_at
+                    .is_some_and(|t| t.elapsed().as_millis() < 400)
+                {
+                    return 0;
+                }
                 if st.popup.is_some() || st.crop_mode {
                     return 0;
                 }
@@ -4705,8 +4947,33 @@ unsafe extern "system" fn editor_wndproc(
                 if !st.is_over_dock(mx, my)
                     && let Some(pt) = st.window_to_source(mx, my)
                 {
-                    // Double-click ArrowMid handle -> reset arrow back to straight!
                     let hrad = st.handle_rad_src();
+                    // Double-click any box-shape rotate handle -> reset rotation back to 0°!
+                    if let Some(idx) = st.selected_idx
+                        && let Some(
+                            Annotation::Rect { rect, angle, .. }
+                            | Annotation::Cloud { rect, angle, .. }
+                            | Annotation::Highlight { rect, angle, .. }
+                            | Annotation::Blur { rect, angle, .. },
+                        ) = st.doc.annotations.get(idx)
+                        && angle.abs() >= 1e-4
+                        && rect_rotate_handle_pos(*rect, *angle).dist(pt) <= hrad
+                    {
+                        st.doc.snapshot();
+                        if let Some(
+                            Annotation::Rect { angle: a, .. }
+                            | Annotation::Cloud { angle: a, .. }
+                            | Annotation::Highlight { angle: a, .. }
+                            | Annotation::Blur { angle: a, .. },
+                        ) = st.doc.annotations.get_mut(idx)
+                        {
+                            *a = 0.0;
+                        }
+                        st.invalidate_doc();
+                        st.request_repaint(hwnd);
+                        return 0;
+                    }
+                    // Double-click ArrowMid handle -> reset arrow back to straight!
                     if let Some(idx) = st.selected_idx
                         && let Some(Annotation::Arrow {
                             start,
@@ -4788,6 +5055,9 @@ unsafe extern "system" fn editor_wndproc(
                     .find(|b| mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h)
                     .copied()
                 {
+                    if !st.poly_points.is_empty() {
+                        st.finish_poly(hwnd);
+                    }
                     st.commit_typing(hwnd);
                     match btn.action {
                         BtnAction::Tool(t) => {
@@ -4898,6 +5168,32 @@ unsafe extern "system" fn editor_wndproc(
 
                 // 3. Direct Manipulation / Crop on Canvas
                 if let Some(pt) = st.window_to_source(mx, my) {
+                    // Active multi-click Path / Triangle placement takes priority over hit-testing shapes
+                    if !st.poly_points.is_empty() {
+                        let last = *st.poly_points.last().unwrap();
+                        let next_pt = if is_shift_down() {
+                            snap_angle_45(last, pt)
+                        } else {
+                            pt
+                        };
+                        if st.is_triangle_mode() {
+                            if last.dist(next_pt) >= 4.0 {
+                                st.poly_points.push(next_pt);
+                                st.poly_cursor = next_pt;
+                                if st.poly_points.len() == 3 {
+                                    st.finish_poly(hwnd);
+                                } else {
+                                    st.request_repaint(hwnd);
+                                }
+                            }
+                        } else if last.dist(next_pt) >= 5.0 {
+                            st.poly_points.push(next_pt);
+                            st.poly_cursor = next_pt;
+                            st.request_repaint(hwnd);
+                        }
+                        return 0;
+                    }
+
                     if st.crop_mode {
                         st.drawing = true;
                         st.drag_start = pt;
@@ -4920,6 +5216,23 @@ unsafe extern "system" fn editor_wndproc(
                             st.set_status(hwnd, tr.status_deleted);
                             return 0;
                         }
+                        if hkind == HandleKind::Rotate && ann.is_point_rotatable() {
+                            let (bx, by, bw, bh) = ann.bounds();
+                            let center = PointF::new(bx + bw * 0.5, by + bh * 0.5);
+                            let orig_top_mid = PointF::new(center.x, by);
+                            let orig_knob = PointF::new(center.x, by - 28.0);
+                            let start_angle = (pt.y - center.y).atan2(pt.x - center.x);
+                            st.rotate_drag = Some(RotateDrag {
+                                orig_ann: ann.clone(),
+                                center,
+                                orig_top_mid,
+                                orig_knob,
+                                start_angle,
+                                cur_delta: 0.0,
+                            });
+                        } else {
+                            st.rotate_drag = None;
+                        }
                         st.active_handle = Some(hkind);
                         st.edit_snapshot_taken = false;
                         SetCapture(hwnd);
@@ -4939,7 +5252,12 @@ unsafe extern "system" fn editor_wndproc(
 
                     // 3c. Clicked empty space -> create new annotation with active tool
                     st.selected_idx = None;
-                    if st.tool == ToolKind::Step {
+                    if st.is_poly_mode() {
+                        st.poly_points.push(pt);
+                        st.poly_cursor = pt;
+                        st.status_msg = None;
+                        st.request_repaint(hwnd);
+                    } else if st.tool == ToolKind::Step {
                         let num = st.doc.next_step_number();
                         let rad = st.step_radius();
                         st.doc.push(Annotation::Step {
@@ -4982,6 +5300,10 @@ unsafe extern "system" fn editor_wndproc(
                 0
             }
             WM_RBUTTONUP => {
+                if !st.poly_points.is_empty() {
+                    st.finish_poly(hwnd);
+                    return 0;
+                }
                 let mx = (lparam & 0xFFFF) as i16 as f32;
                 let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                 if let Some(btn) = st
@@ -5098,6 +5420,7 @@ unsafe extern "system" fn editor_wndproc(
                 }
                 if st.active_handle.is_some() {
                     st.active_handle = None;
+                    st.rotate_drag = None;
                     st.edit_snapshot_taken = false;
                     ReleaseCapture();
                     st.request_repaint(hwnd);
@@ -5241,6 +5564,9 @@ unsafe extern "system" fn editor_wndproc(
 }
 
 fn select_tool(st: &mut EditorState, hwnd: HWND, tool: ToolKind) {
+    if !st.poly_points.is_empty() {
+        st.cancel_poly(hwnd);
+    }
     st.tool = tool;
     if st.settings.last_tool != tool {
         st.settings.last_tool = tool;
@@ -5509,6 +5835,7 @@ mod tests {
                 w: 120,
                 h: 70,
             },
+            angle: 0.0,
             color: Rgba::RED,
             thickness: 3.0,
             arc_size: CloudArcSize::Medium,

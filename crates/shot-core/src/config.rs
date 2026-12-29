@@ -201,6 +201,7 @@ impl AppSettings {
                         "double" => ArrowStyle::Double,
                         "dashed" => ArrowStyle::Dashed,
                         "elbow" => ArrowStyle::Elbow,
+                        "path" => ArrowStyle::Path,
                         _ => ArrowStyle::Sleek,
                     };
                 }
@@ -209,6 +210,7 @@ impl AppSettings {
                         "ellipse" => ShapeStyle::Ellipse,
                         "dashed" => ShapeStyle::DashedRect,
                         "filled" => ShapeStyle::FilledBox,
+                        "triangle" => ShapeStyle::Triangle,
                         _ => ShapeStyle::Rect,
                     };
                 }
@@ -328,12 +330,14 @@ impl AppSettings {
             ArrowStyle::Double => "double",
             ArrowStyle::Dashed => "dashed",
             ArrowStyle::Elbow => "elbow",
+            ArrowStyle::Path => "path",
         };
         let shape = match self.shape_style {
             ShapeStyle::Rect => "rect",
             ShapeStyle::Ellipse => "ellipse",
             ShapeStyle::DashedRect => "dashed",
             ShapeStyle::FilledBox => "filled",
+            ShapeStyle::Triangle => "triangle",
         };
         let text = match self.text_style {
             TextNoteStyle::Auto => "auto",

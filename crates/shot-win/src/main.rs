@@ -139,6 +139,7 @@ fn main() {
                 .iter()
                 .map(|(_, rect)| Annotation::Blur {
                     rect: *rect,
+                    angle: 0.0,
                     block_size: 14,
                 })
                 .collect();
