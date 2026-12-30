@@ -340,7 +340,7 @@ static EN: Strings = Strings {
     row_key_tools: "Quick tools",
 
     about_tagline: "Lightweight native Rust screenshot studio for Windows 11",
-    about_stack: "100% Offline · Direct2D GPU + Acrylic · ~1.2 MB · MIT",
+    about_stack: "100% Offline · Direct2D GPU + Acrylic · ~1.4 MB · MIT",
     row_open_folder: "Captures folder",
     row_reset_all: "Reset settings",
 
@@ -383,8 +383,8 @@ static EN: Strings = Strings {
     status_column_running: "Finding the numbers...",
     status_column_done: "{n} masked · Click the next number, then check before sending",
     status_column_none: "No number here · Drag to mask by hand",
-    hint_arrow: "Arrow [A] · Drag to draw · Right-click tool for 6 styles · Shift: 45°",
-    hint_rect: "Shape [R] · Drag to draw · Right-click tool for 4 shapes · Shift: 1:1",
+    hint_arrow: "Arrow [A] · Drag to draw · Right-click tool for 7 styles · Shift: 45°",
+    hint_rect: "Shape [R] · Drag to draw · Right-click tool for 5 shapes · Shift: 1:1",
     hint_cloud: "Cloud [C] · Drag across for a box, go round for a loop · Click the tool again for options",
     hint_highlight: "Highlight [H] · Drag marker · Shift: straight band",
     hint_text: "Text [T] · Click to type · Wheel: size · Click the tool again for size and style",
@@ -492,7 +492,7 @@ static VI: Strings = Strings {
     row_key_tools: "Công cụ nhanh",
 
     about_tagline: "Chụp & chú thích màn hình Rust thuần cho Windows 11",
-    about_stack: "100% Ngoại tuyến · Direct2D GPU + Acrylic · ~1.2 MB · MIT",
+    about_stack: "100% Ngoại tuyến · Direct2D GPU + Acrylic · ~1.4 MB · MIT",
     row_open_folder: "Thư mục ảnh đã lưu",
     row_reset_all: "Khôi phục mặc định",
 
@@ -535,8 +535,8 @@ static VI: Strings = Strings {
     status_column_running: "Đang tìm số tiền...",
     status_column_done: "Đã che {n} chỗ · Bấm tiếp số khác, xem lại trước khi gửi",
     status_column_none: "Không thấy con số ở đây · Kéo để che bằng tay",
-    hint_arrow: "Mũi tên [A] · Kéo để vẽ · Chuột phải vào nút chọn 6 kiểu · Shift: 45°",
-    hint_rect: "Hình khối [R] · Kéo để vẽ · Chuột phải vào nút chọn 4 hình · Shift: vuông/tròn",
+    hint_arrow: "Mũi tên [A] · Kéo để vẽ · Chuột phải vào nút chọn 7 kiểu · Shift: 45°",
+    hint_rect: "Hình khối [R] · Kéo để vẽ · Chuột phải vào nút chọn 5 hình · Shift: vuông/tròn",
     hint_cloud: "Khoanh mây [C] · Kéo chéo: khung, vẽ vòng: tự do · Bấm lại nút để đổi kiểu",
     hint_highlight: "Dạ quang [H] · Kéo đánh dấu · Shift: dải thẳng",
     hint_text: "Chữ [T] · Bấm để gõ · Cuộn: cỡ chữ · Bấm lại nút để đổi cỡ, kiểu nền",
@@ -644,7 +644,7 @@ static ZH: Strings = Strings {
     row_key_tools: "快速工具",
 
     about_tagline: "Windows 11 原生 Rust 超轻量截图工具",
-    about_stack: "100% 离线 · Direct2D GPU + Acrylic · ~1.2 MB · MIT",
+    about_stack: "100% 离线 · Direct2D GPU + Acrylic · ~1.4 MB · MIT",
     row_open_folder: "截图文件夹",
     row_reset_all: "恢复默认设置",
 
@@ -687,8 +687,8 @@ static ZH: Strings = Strings {
     status_column_running: "正在查找数字...",
     status_column_done: "已遮挡 {n} 处 · 可继续点击其他数字，发送前请检查",
     status_column_none: "此处没有数字 · 可拖动手动遮挡",
-    hint_arrow: "箭头 [A] · 拖动绘制 · 右键图标切换 6 种样式 · Shift: 45°",
-    hint_rect: "图形 [R] · 拖动绘制 · 右键图标切换 4 种图形 · Shift: 正比",
+    hint_arrow: "箭头 [A] · 拖动绘制 · 右键图标切换 7 种样式 · Shift: 45°",
+    hint_rect: "图形 [R] · 拖动绘制 · 右键图标切换 5 种图形 · Shift: 正比",
     hint_cloud: "云线 [C] · 斜拖为矩形，绕圈为自由形 · 再次点击工具可设置",
     hint_highlight: "高亮 [H] · 拖动标记 · Shift: 水平条",
     hint_text: "文字 [T] · 点击输入 · 滚轮调字号 · 再次点击工具可设置",
@@ -796,7 +796,7 @@ static JA: Strings = Strings {
     row_key_tools: "クイックツール",
 
     about_tagline: "Windows 11 向け超軽量ネイティブ Rust スクリーンショット",
-    about_stack: "完全オフライン · Direct2D GPU + Acrylic · ~1.2 MB · MIT",
+    about_stack: "完全オフライン · Direct2D GPU + Acrylic · ~1.4 MB · MIT",
     row_open_folder: "保存フォルダ",
     row_reset_all: "設定をリセット",
 
@@ -839,8 +839,8 @@ static JA: Strings = Strings {
     status_column_running: "数字を検索中...",
     status_column_done: "{n} 件を隠しました · 次の数字をクリック、送信前に確認",
     status_column_none: "ここに数字はありません · ドラッグで隠せます",
-    hint_arrow: "矢印 [A] · ドラッグ描画 · 右クリックで6種切替 · Shift: 45°",
-    hint_rect: "図形 [R] · ドラッグ描画 · 右クリックで4種切替 · Shift: 正比",
+    hint_arrow: "矢印 [A] · ドラッグ描画 · 右クリックで7種切替 · Shift: 45°",
+    hint_rect: "図形 [R] · ドラッグ描画 · 右クリックで5種切替 · Shift: 正比",
     hint_cloud: "雲 [C] · 斜めにドラッグで四角、囲むと自由形 · もう一度クリックで設定",
     hint_highlight: "蛍光 [H] · ドラッグで強調 · Shift: 直線",
     hint_text: "文字 [T] · クリックで入力 · ホイールでサイズ · もう一度クリックで設定",
@@ -857,3 +857,18 @@ static JA: Strings = Strings {
     tray_folder: "保存フォルダを開く",
     tray_quit: "Dahodo Shot を終了",
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ArrowStyle, ShapeStyle};
+
+    #[test]
+    fn hints_name_the_real_number_of_styles() {
+        for lang in Language::ALL {
+            let tr = lang.strings();
+            assert!(tr.hint_arrow.contains(&ArrowStyle::ALL.len().to_string()));
+            assert!(tr.hint_rect.contains(&ShapeStyle::ALL.len().to_string()));
+        }
+    }
+}

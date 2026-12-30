@@ -176,8 +176,7 @@ fn main() {
             }
         }
         Some("--settings") => {
-            let hwnd_opt = None;
-            settings_win::open_settings_window(hwnd_opt);
+            settings_win::open_settings_window(false);
             // Keep process alive until settings window closes
             std::thread::sleep(std::time::Duration::from_millis(120));
             while settings_win::is_settings_open() {
@@ -196,4 +195,5 @@ fn main() {
             tray::run_tray_loop();
         }
     }
+    d2d::release_shared();
 }

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::i18n::Language;
 use crate::model::{
@@ -156,18 +157,35 @@ impl AppSettings {
     }
 
     pub fn load() -> Self {
+        let _guard = lock_file();
         Self::load_from(&Self::default_path())
     }
 
-    pub fn save(&self) {
-        let _ = self.save_to(&Self::default_path());
+    /// Change some settings and store them, leaving every other setting as it is on disk.
+    /// The editor and the Settings window each hold a copy: writing a whole copy back would
+    /// undo what the other one just saved.
+    pub fn update(&self, change: impl FnOnce(&mut Self)) -> Self {
+        let _guard = lock_file();
+        self.update_at(&Self::default_path(), change)
+    }
+
+    fn update_at(&self, path: &Path, change: impl FnOnce(&mut Self)) -> Self {
+        // An unreadable file must not reset everything to defaults: keep the copy in memory.
+        let mut next = match fs::read_to_string(path) {
+            Ok(raw) if !raw.trim().is_empty() => Self::parse(&raw),
+            _ => self.clone(),
+        };
+        change(&mut next);
+        let _ = next.save_to(path);
+        next
     }
 
     pub fn load_from(path: &Path) -> Self {
+        fs::read_to_string(path).map_or_else(|_| Self::default(), |raw| Self::parse(&raw))
+    }
+
+    fn parse(raw: &str) -> Self {
         let mut s = Self::default();
-        let Ok(raw) = fs::read_to_string(path) else {
-            return s;
-        };
         // Files written before 0.8.8 list every default. Move untouched defaults to the new ones,
         // keep everything the user picked.
         let old_file = !raw.lines().any(|l| l.starts_with("settings_version="));
@@ -393,9 +411,41 @@ impl AppSettings {
     }
 }
 
+static FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_file() -> MutexGuard<'static, ()> {
+    FILE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_open_windows_do_not_undo_each_other() {
+        let path = std::env::temp_dir().join(format!("shot-update-{}.ini", std::process::id()));
+        AppSettings::default().save_to(&path).unwrap();
+        let editor = AppSettings::load_from(&path);
+        let settings_window = AppSettings::load_from(&path);
+
+        settings_window.update_at(&path, |s| {
+            s.hotkey_vk = 0x51;
+            s.accent = AccentColor::Amber;
+        });
+        editor.update_at(&path, |s| s.last_tool = ToolKind::Rect);
+        let after = settings_window.update_at(&path, |s| s.cloud_note = false);
+
+        assert_eq!(after, AppSettings::load_from(&path));
+        assert_eq!(after.hotkey_vk, 0x51);
+        assert_eq!(after.accent, AccentColor::Amber);
+        assert_eq!(after.last_tool, ToolKind::Rect);
+        assert!(!after.cloud_note);
+
+        // File gone or cut short: the copy in memory is the best thing left.
+        fs::write(&path, "").unwrap();
+        assert_eq!(after.update_at(&path, |_| {}), after);
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn settings_roundtrip_persists_cleanly() {

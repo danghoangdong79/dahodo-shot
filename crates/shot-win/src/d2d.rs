@@ -277,6 +277,12 @@ pub fn warm_up() {
     let _ = get_or_init_factories();
 }
 
+/// Let go of the shared factories while Direct2D is still loaded. Left to the end of the process
+/// they are released after its libraries are gone, and the exit code comes out as a failure.
+pub fn release_shared() {
+    SHARED_FACTORIES.with(|cell| cell.borrow_mut().take());
+}
+
 impl D2dRenderer {
     pub fn new() -> Result<Self, String> {
         let f = get_or_init_factories()?;

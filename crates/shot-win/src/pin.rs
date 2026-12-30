@@ -25,12 +25,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindow, KillTimer, LWA_ALPHA,
-    LoadCursorW, MSG, PostMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+    LoadCursorW, MINMAXINFO, MSG, PostMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP,
+    WM_SIZE, WM_SIZING, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::clipboard::copy_image_to_clipboard;
@@ -48,8 +49,11 @@ const WMSZ_BOTTOMRIGHT: u32 = 8;
 
 const MIN_ZOOM: f32 = 0.20;
 const MAX_ZOOM: f32 = 2.50;
-const MIN_W: f32 = 100.0;
-const MIN_H: f32 = 64.0;
+/// Smallest pin that can still be grabbed: long side, short side.
+const MIN_LONG: f32 = 40.0;
+const MIN_SHORT: f32 = 12.0;
+/// Win32 window coordinates stop at 16 bits.
+const MAX_SIDE: f32 = 32_000.0;
 const RESIZE_GRIP: i32 = 7;
 const WM_APP_PIN_ACCENT: u32 = WM_APP + 14;
 const COPY_FLASH_TIMER_ID: usize = 1;
@@ -133,41 +137,34 @@ struct PinState {
     closed: bool,
 }
 
+/// Zoom levels a picture may take. A pin always keeps the shape of its picture, so the smallest
+/// size is reached by zooming, never by stretching one side.
+fn zoom_range(img_w: u32, img_h: u32) -> (f32, f32) {
+    let (w, h) = (img_w.max(1) as f32, img_h.max(1) as f32);
+    let (long, short) = (w.max(h), w.min(h));
+    let max = MAX_ZOOM.min(MAX_SIDE / long);
+    let min = MIN_ZOOM
+        .max(MIN_LONG / long)
+        .max(MIN_SHORT / short)
+        .min(max);
+    (min, max)
+}
+
+/// Window size for a picture at `zoom`, with the zoom that was really used.
+fn pin_size(img_w: u32, img_h: u32, zoom: f32) -> (i32, i32, f32) {
+    let (min, max) = zoom_range(img_w, img_h);
+    let z = zoom.clamp(min, max);
+    let side = |px: u32| ((px as f32 * z).round() as i32).max(1);
+    (side(img_w), side(img_h), z)
+}
+
 fn constrain_pin_rect(edge: u32, r: &mut RECT, img_w: u32, img_h: u32) -> f32 {
-    let iw = img_w.max(1) as f32;
-    let ih = img_h.max(1) as f32;
-    let aspect = iw / ih;
-
-    let min_w = MIN_W.max(iw * MIN_ZOOM).min(iw * MAX_ZOOM);
-    let min_h = MIN_H.max(ih * MIN_ZOOM).min(ih * MAX_H_FACTOR);
-    let mut w = (r.right - r.left).max(1) as f32;
-    let mut h = (r.bottom - r.top).max(1) as f32;
-
-    let use_height = matches!(edge, WMSZ_TOP | WMSZ_BOTTOM);
-    if use_height {
-        h = h.clamp(min_h, ih * MAX_ZOOM);
-        w = h * aspect;
-        if w < min_w {
-            w = min_w;
-            h = w / aspect;
-        } else if w > iw * MAX_ZOOM {
-            w = iw * MAX_ZOOM;
-            h = w / aspect;
-        }
+    let wanted = if matches!(edge, WMSZ_TOP | WMSZ_BOTTOM) {
+        (r.bottom - r.top) as f32 / img_h.max(1) as f32
     } else {
-        w = w.clamp(min_w, iw * MAX_ZOOM);
-        h = w / aspect;
-        if h < min_h {
-            h = min_h;
-            w = h * aspect;
-        } else if h > ih * MAX_ZOOM {
-            h = ih * MAX_ZOOM;
-            w = h * aspect;
-        }
-    }
-
-    let nw = w.round() as i32;
-    let nh = h.round() as i32;
+        (r.right - r.left) as f32 / img_w.max(1) as f32
+    };
+    let (nw, nh, zoom) = pin_size(img_w, img_h, wanted);
 
     match edge {
         WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT => r.left = r.right - nw,
@@ -177,15 +174,12 @@ fn constrain_pin_rect(edge: u32, r: &mut RECT, img_w: u32, img_h: u32) -> f32 {
         WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT => r.top = r.bottom - nh,
         _ => r.bottom = r.top + nh,
     }
-    (w / iw).clamp(MIN_ZOOM, MAX_ZOOM)
+    zoom
 }
 
-const MAX_H_FACTOR: f32 = MAX_ZOOM;
-
 unsafe fn apply_pin_zoom(hwnd: HWND, st: &mut PinState, next_zoom: f32) {
-    st.zoom = next_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-    let nw = ((st.image.width as f32 * st.zoom).round() as i32).max(MIN_W as i32);
-    let nh = ((st.image.height as f32 * st.zoom).round() as i32).max(MIN_H as i32);
+    let (nw, nh, zoom) = pin_size(st.image.width, st.image.height, next_zoom);
+    st.zoom = zoom;
     unsafe {
         let mut wr: RECT = std::mem::zeroed();
         GetWindowRect(hwnd, &mut wr);
@@ -226,18 +220,15 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
         let sw = (work.right - work.left).max(800);
         let sh = (work.bottom - work.top).max(600);
         let (init_zoom, init_w, init_h, wx, wy) = if let Some((px, py)) = screen_pos {
-            let iw = (image.width as i32).max(64);
-            let ih = (image.height as i32).max(48);
-            (1.0f32, iw, ih, px, py)
+            let (iw, ih, z) = pin_size(image.width, image.height, 1.0);
+            (z, iw, ih, px, py)
         } else {
             let max_w = (sw as f32 * 0.55).max(320.0);
             let max_h = (sh as f32 * 0.55).max(240.0);
             let z = (max_w / image.width.max(1) as f32)
                 .min(max_h / image.height.max(1) as f32)
-                .min(1.0)
-                .clamp(0.25, 1.0);
-            let iw = ((image.width as f32 * z).round() as i32).max(120);
-            let ih = ((image.height as f32 * z).round() as i32).max(80);
+                .min(1.0);
+            let (iw, ih, z) = pin_size(image.width, image.height, z);
             (
                 z,
                 iw,
@@ -301,6 +292,16 @@ pub fn open_pinned_at(image: ImageBuf, screen_pos: Option<(i32, i32)>) {
         }
 
         set_window_cloaked(hwnd, true);
+        // Creation applies the title bar minimum too: ask again for the real size.
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            wx,
+            wy,
+            init_w,
+            init_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         state.dwm_chrome = apply_win11_pin_chrome(hwnd, accent);
         SetLayeredWindowAttributes(hwnd, 0, state.alpha, LWA_ALPHA);
         ShowWindow(hwnd, SW_SHOW);
@@ -336,6 +337,20 @@ unsafe extern "system" fn pin_wndproc(
         if msg == WM_NCCALCSIZE && wparam != 0 {
             return 0;
         }
+        if msg == WM_WINDOWPOSCHANGING {
+            // The default handler also refuses to go below a title bar's height.
+            return 0;
+        }
+        if msg == WM_GETMINMAXINFO && lparam != 0 {
+            // Windows caps resizable windows at the screen size, which would squash a zoomed pin.
+            let mm = &mut *(lparam as *mut MINMAXINFO);
+            mm.ptMinTrackSize = POINT { x: 1, y: 1 };
+            mm.ptMaxTrackSize = POINT {
+                x: MAX_SIDE as i32,
+                y: MAX_SIDE as i32,
+            };
+            return 0;
+        }
 
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinState;
         if ptr.is_null() {
@@ -353,10 +368,13 @@ unsafe extern "system" fn pin_wndproc(
                 ScreenToClient(hwnd, &mut pt);
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                let l = pt.x < RESIZE_GRIP;
-                let r = pt.x >= rc.right - RESIZE_GRIP;
-                let t = pt.y < RESIZE_GRIP;
-                let b = pt.y >= rc.bottom - RESIZE_GRIP;
+                // Thin strips keep half their height for moving the pin.
+                let gx = RESIZE_GRIP.min(rc.right / 4);
+                let gy = RESIZE_GRIP.min(rc.bottom / 4);
+                let l = pt.x < gx;
+                let r = pt.x >= rc.right - gx;
+                let t = pt.y < gy;
+                let b = pt.y >= rc.bottom - gy;
                 let hit = match (l, r, t, b) {
                     (true, _, true, _) => HTTOPLEFT,
                     (_, true, true, _) => HTTOPRIGHT,
@@ -553,6 +571,34 @@ mod tests {
         assert_eq!(top.bottom, 350);
         assert_eq!(top.bottom - top.top, 300);
         assert_eq!(top.right - top.left, 600);
+    }
+
+    #[test]
+    fn pins_keep_the_shape_of_the_picture() {
+        for (w, h) in [
+            (600, 30),
+            (900, 40),
+            (1200, 12),
+            (60, 300),
+            (24, 24),
+            (5, 5),
+            (1600, 900),
+            (2600, 1400),
+            (5600, 2720),
+            (16_000, 200),
+        ] {
+            let (min, max) = zoom_range(w, h);
+            assert!(min <= max, "{w}x{h}");
+            for zoom in [0.0, 0.2, 0.5, 1.0, 1.7, 9.0] {
+                let (nw, nh, z) = pin_size(w, h, zoom);
+                // One pixel of rounding is all the shape may lose.
+                assert!((nw as f32 - w as f32 * z).abs() <= 1.0, "{w}x{h} at {zoom}");
+                assert!((nh as f32 - h as f32 * z).abs() <= 1.0, "{w}x{h} at {zoom}");
+                assert!(nw <= MAX_SIDE as i32 && nh <= MAX_SIDE as i32);
+            }
+        }
+        // A one-line strip opens at its own size.
+        assert_eq!(pin_size(600, 30, 1.0), (600, 30, 1.0));
     }
 
     #[test]

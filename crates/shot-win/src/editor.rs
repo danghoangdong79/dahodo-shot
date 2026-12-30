@@ -9,10 +9,9 @@ use std::ffi::c_void;
 
 use shot_core::{
     Annotation, AppSettings, ArrowStyle, BackdropCache, CloudArcSize, CloudMode, CloudShape,
-    Document, Edge, HandleKind, ImageBuf, PointF, RectI, Rgba, SensitiveKind, ShapeStyle,
-    TextNoteStyle, ToolKind, default_arrow_ctrl, note_radius, read_cloud_gesture,
-    rect_rotate_handle_pos, render_final_cached, rotate_point, save_png, smooth_polyline,
-    snap_angle_45, snap_rotation_angle, snap_square,
+    Document, Edge, HandleKind, HandleSpace, ImageBuf, PointF, RectI, Rgba, SensitiveKind,
+    ShapeStyle, TextNoteStyle, ToolKind, default_arrow_ctrl, note_radius, read_cloud_gesture,
+    render_final_cached, rotate_point, save_png, smooth_polyline, snap_angle_45, snap_square,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -51,7 +50,7 @@ use crate::icon::{load_app_icon, render_text_pill_rgba, wide};
 use crate::ocr::{extract_text_native, scan_column, scan_sensitive};
 use crate::overlay::HeldOverlay;
 use crate::settings_win::{
-    WM_APP_SETTINGS_CHANGED, open_settings_window, open_settings_window_topmost,
+    WM_APP_SETTINGS_CHANGED, editor_closed, editor_opened, open_settings_window,
 };
 use crate::shell_dialogs::{cleanup_old_captures, pick_custom_color, pick_save_png_path};
 
@@ -201,12 +200,11 @@ struct InlineContext {
     mon_bounds: (f32, f32, f32, f32),
 }
 
+/// The shape as it was when its rotation knob was grabbed, so turning never adds up errors.
 struct RotateDrag {
     orig_ann: Annotation,
-    center: PointF,
-    orig_top_mid: PointF,
-    orig_knob: PointF,
-    start_angle: f32,
+    grabbed_at: PointF,
+    stem: (PointF, PointF),
     cur_delta: f32,
 }
 
@@ -221,7 +219,6 @@ struct EditorState {
     selected_idx: Option<usize>,
     /// Active dragged handle on selected_idx
     active_handle: Option<HandleKind>,
-    /// Snapshot for drift-free rotation of point-based shapes (`Triangle`, `Path`, `CloudFreehand`, `Pen`)
     rotate_drag: Option<RotateDrag>,
     /// True while dragging selected annotation body to reposition
     moving_selected: bool,
@@ -757,7 +754,7 @@ impl EditorState {
         let pct = pct.clamp(60, 300);
         if pct != self.settings.text_scale {
             self.settings.text_scale = pct;
-            self.settings.save();
+            self.settings.update(|s| s.text_scale = pct);
         }
     }
 
@@ -775,6 +772,14 @@ impl EditorState {
 
     fn handle_rad_src(&self) -> f32 {
         (12.0 * self.scale / self.canvas_ratio.max(0.2)).clamp(10.0, 34.0)
+    }
+
+    fn handle_space(&self) -> HandleSpace {
+        HandleSpace {
+            unit: self.scale / self.canvas_ratio.max(0.05),
+            width: self.doc.source.width as f32,
+            height: self.doc.source.height as f32,
+        }
     }
 
     fn invalidate_doc(&mut self) {
@@ -943,13 +948,13 @@ impl EditorState {
 
     fn apply_note_style(&mut self, hwnd: HWND, style: TextNoteStyle) {
         self.settings.text_style = style;
-        self.settings.save();
+        self.settings.update(|s| s.text_style = style);
         self.restyle_selected_text(hwnd, style);
     }
 
     fn apply_text_size(&mut self, hwnd: HWND, percent: u32) {
         self.settings.text_scale = percent;
-        self.settings.save();
+        self.settings.update(|s| s.text_scale = percent);
         let px = self.note_font_px();
         if let Some(ref mut ts) = self.typing {
             ts.font_px = px;
@@ -1054,7 +1059,7 @@ impl EditorState {
             self.cancel_poly(hwnd);
         }
         self.settings.arrow_style = new_style;
-        self.settings.save();
+        self.settings.update(|s| s.arrow_style = new_style);
         if new_style != ArrowStyle::Path
             && let Some(idx) = self.selected_idx
             && let Some(Annotation::Arrow {
@@ -1085,7 +1090,7 @@ impl EditorState {
             self.cancel_poly(hwnd);
         }
         self.settings.shape_style = new_style;
-        self.settings.save();
+        self.settings.update(|s| s.shape_style = new_style);
         if new_style != ShapeStyle::Triangle
             && let Some(idx) = self.selected_idx
             && let Some(Annotation::Rect { style, .. }) = self.doc.annotations.get_mut(idx)
@@ -1102,7 +1107,7 @@ impl EditorState {
 
     fn apply_cloud_mode(&mut self, hwnd: HWND, mode: CloudMode) {
         self.settings.cloud_mode = mode;
-        self.settings.save();
+        self.settings.update(|s| s.cloud_mode = mode);
         let tr = self.settings.language.strings();
         let lbl = match mode {
             CloudMode::Auto => tr.opt_auto,
@@ -1114,7 +1119,7 @@ impl EditorState {
 
     fn apply_cloud_arc(&mut self, hwnd: HWND, arc: CloudArcSize) {
         self.settings.cloud_arc = arc;
-        self.settings.save();
+        self.settings.update(|s| s.cloud_arc = arc);
         if let Some(idx) = self.selected_idx {
             match self.doc.annotations.get_mut(idx) {
                 Some(Annotation::Cloud { arc_size, .. })
@@ -1135,8 +1140,9 @@ impl EditorState {
     }
 
     fn toggle_cloud_note(&mut self, hwnd: HWND) {
-        self.settings.cloud_note = !self.settings.cloud_note;
-        self.settings.save();
+        let on = !self.settings.cloud_note;
+        self.settings.cloud_note = on;
+        self.settings.update(|s| s.cloud_note = on);
         self.request_repaint(hwnd);
     }
 
@@ -2589,12 +2595,13 @@ impl EditorState {
 
         // Draw stem connecting edge midpoint to the Rotate knob for all rotatable annotations
         let stem = if let Some(ref rd) = self.rotate_drag {
+            let c = rd.orig_ann.rotation_center();
             Some((
-                rotate_point(rd.orig_top_mid, rd.center, rd.cur_delta),
-                rotate_point(rd.orig_knob, rd.center, rd.cur_delta),
+                rotate_point(rd.stem.0, c, rd.cur_delta),
+                rotate_point(rd.stem.1, c, rd.cur_delta),
             ))
         } else {
-            ann.rotate_handle_stem()
+            ann.rotate_handle_stem(&self.handle_space())
         };
         if let Some((stem_base, stem_knob)) = stem {
             self.d2d.draw_line(
@@ -2606,13 +2613,10 @@ impl EditorState {
         }
 
         // Draw every interactive control handle (Arrow endpoints + bend midpoint, corners/rotate, vertices, Delete ×)
-        for (kind, src_pt) in ann.handles() {
-            let src_pt = if kind == HandleKind::Rotate
-                && let Some(ref rd) = self.rotate_drag
-            {
-                rotate_point(rd.orig_knob, rd.center, rd.cur_delta)
-            } else {
-                src_pt
+        for (kind, src_pt) in ann.handles(&self.handle_space()) {
+            let src_pt = match (kind, stem) {
+                (HandleKind::Rotate, Some((_, knob))) => knob,
+                _ => src_pt,
             };
             let wp = self.source_to_window(src_pt);
             let hovered = self.hover_handle == Some(kind) || self.active_handle == Some(kind);
@@ -4160,6 +4164,7 @@ pub fn open_inline_overlay(
             drop(held);
             return None;
         }
+        editor_opened(hwnd);
         let t_win = t0.elapsed();
 
         set_window_cloaked(hwnd, true);
@@ -4271,6 +4276,7 @@ pub fn open_editor(image: ImageBuf) -> Option<ImageBuf> {
             DeleteObject(dark_br);
             return None;
         }
+        editor_opened(hwnd);
 
         SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, icon_big as LPARAM);
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, icon_small as LPARAM);
@@ -4686,8 +4692,9 @@ unsafe extern "system" fn editor_wndproc(
                     }
                     0x42 => {
                         st.doc.toggle_beautify();
-                        st.settings.frame_enabled = st.doc.beautify.enabled;
-                        st.settings.save();
+                        let on = st.doc.beautify.enabled;
+                        st.settings.frame_enabled = on;
+                        st.settings.update(|s| s.frame_enabled = on);
                         st.status_msg = None;
                         st.invalidate_doc();
                         st.request_repaint(hwnd);
@@ -4761,11 +4768,11 @@ unsafe extern "system" fn editor_wndproc(
                             if hkind == HandleKind::Rotate
                                 && let Some(ref mut rd) = st.rotate_drag
                             {
-                                let raw_delta =
-                                    (pt.y - rd.center.y).atan2(pt.x - rd.center.x) - rd.start_angle;
-                                let delta = snap_rotation_angle(raw_delta, is_shift_down());
+                                let (turned, delta) =
+                                    rd.orig_ann
+                                        .dragged_around(rd.grabbed_at, pt, is_shift_down());
                                 rd.cur_delta = delta;
-                                *ann = rd.orig_ann.rotated_by(rd.center, delta);
+                                *ann = turned;
                             } else {
                                 ann.drag_handle(hkind, pt, is_shift_down());
                             }
@@ -4892,7 +4899,7 @@ unsafe extern "system" fn editor_wndproc(
                     && let (Some(idx), Some(pt)) = (st.selected_idx, src_pt)
                     && let Some(ann) = st.doc.annotations.get(idx)
                 {
-                    ann.hit_test_handle(pt, st.handle_rad_src())
+                    ann.hit_test_handle(pt, st.handle_rad_src(), &st.handle_space())
                 } else {
                     None
                 };
@@ -4951,13 +4958,14 @@ unsafe extern "system" fn editor_wndproc(
                     // Double-click any box-shape rotate handle -> reset rotation back to 0°!
                     if let Some(idx) = st.selected_idx
                         && let Some(
-                            Annotation::Rect { rect, angle, .. }
-                            | Annotation::Cloud { rect, angle, .. }
-                            | Annotation::Highlight { rect, angle, .. }
-                            | Annotation::Blur { rect, angle, .. },
+                            ann @ (Annotation::Rect { angle, .. }
+                            | Annotation::Cloud { angle, .. }
+                            | Annotation::Highlight { angle, .. }
+                            | Annotation::Blur { angle, .. }),
                         ) = st.doc.annotations.get(idx)
                         && angle.abs() >= 1e-4
-                        && rect_rotate_handle_pos(*rect, *angle).dist(pt) <= hrad
+                        && ann.hit_test_handle(pt, hrad, &st.handle_space())
+                            == Some(HandleKind::Rotate)
                     {
                         st.doc.snapshot();
                         if let Some(
@@ -5109,11 +5117,7 @@ unsafe extern "system" fn editor_wndproc(
                         }
                         BtnAction::Save => st.do_save(hwnd),
                         BtnAction::OpenSettings => {
-                            if st.is_inline() {
-                                open_settings_window_topmost(Some(hwnd as isize), true);
-                            } else {
-                                open_settings_window(Some(hwnd as isize));
-                            }
+                            open_settings_window(st.is_inline());
                         }
                         BtnAction::SetArrowStyle(style) => st.apply_arrow_style(hwnd, style),
                         BtnAction::SetShapeStyle(style) => st.apply_shape_style(hwnd, style),
@@ -5206,7 +5210,8 @@ unsafe extern "system" fn editor_wndproc(
                     // 3a. Hit-test handles of currently selected annotation first
                     if let Some(idx) = st.selected_idx
                         && let Some(ann) = st.doc.annotations.get(idx)
-                        && let Some(hkind) = ann.hit_test_handle(pt, st.handle_rad_src())
+                        && let Some(hkind) =
+                            ann.hit_test_handle(pt, st.handle_rad_src(), &st.handle_space())
                     {
                         if hkind == HandleKind::DeleteBtn {
                             st.doc.remove_at(idx);
@@ -5216,23 +5221,17 @@ unsafe extern "system" fn editor_wndproc(
                             st.set_status(hwnd, tr.status_deleted);
                             return 0;
                         }
-                        if hkind == HandleKind::Rotate && ann.is_point_rotatable() {
-                            let (bx, by, bw, bh) = ann.bounds();
-                            let center = PointF::new(bx + bw * 0.5, by + bh * 0.5);
-                            let orig_top_mid = PointF::new(center.x, by);
-                            let orig_knob = PointF::new(center.x, by - 28.0);
-                            let start_angle = (pt.y - center.y).atan2(pt.x - center.x);
-                            st.rotate_drag = Some(RotateDrag {
-                                orig_ann: ann.clone(),
-                                center,
-                                orig_top_mid,
-                                orig_knob,
-                                start_angle,
-                                cur_delta: 0.0,
-                            });
+                        st.rotate_drag = if hkind == HandleKind::Rotate {
+                            ann.rotate_handle_stem(&st.handle_space())
+                                .map(|stem| RotateDrag {
+                                    orig_ann: ann.clone(),
+                                    grabbed_at: pt,
+                                    stem,
+                                    cur_delta: 0.0,
+                                })
                         } else {
-                            st.rotate_drag = None;
-                        }
+                            None
+                        };
                         st.active_handle = Some(hkind);
                         st.edit_snapshot_taken = false;
                         SetCapture(hwnd);
@@ -5325,7 +5324,10 @@ unsafe extern "system" fn editor_wndproc(
                                 st.settings.palette[i] = picked;
                                 st.color_idx = i;
                                 st.settings.last_color_idx = i;
-                                st.settings.save();
+                                st.settings.update(|s| {
+                                    s.palette[i] = picked;
+                                    s.last_color_idx = i;
+                                });
                                 if st.selected_idx.is_some() {
                                     st.recolor_selected(hwnd, picked);
                                 }
@@ -5355,7 +5357,7 @@ unsafe extern "system" fn editor_wndproc(
                             st.tool = t;
                             if st.settings.last_tool != t {
                                 st.settings.last_tool = t;
-                                st.settings.save();
+                                st.settings.update(|s| s.last_tool = t);
                             }
                             st.crop_mode = false;
                             st.popup = Some(PopupState {
@@ -5554,6 +5556,7 @@ unsafe extern "system" fn editor_wndproc(
                 0
             }
             WM_NCDESTROY => {
+                editor_closed(hwnd);
                 st.closed = true;
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 0
@@ -5570,7 +5573,7 @@ fn select_tool(st: &mut EditorState, hwnd: HWND, tool: ToolKind) {
     st.tool = tool;
     if st.settings.last_tool != tool {
         st.settings.last_tool = tool;
-        st.settings.save();
+        st.settings.update(|s| s.last_tool = tool);
     }
     st.crop_mode = false;
     st.popup = None;
@@ -5584,7 +5587,7 @@ fn select_color(st: &mut EditorState, hwnd: HWND, idx: usize) {
     st.color_idx = i;
     if st.settings.last_color_idx != i {
         st.settings.last_color_idx = i;
-        st.settings.save();
+        st.settings.update(|s| s.last_color_idx = i);
     }
     let col = st.current_color();
     if st.selected_idx.is_some() {

@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, WM_APP, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
-    WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
+    WM_SETFOCUS, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::d2d::{
@@ -65,7 +65,7 @@ pub fn notify_settings_hotkey_status() {
 }
 
 static ACTIVE_SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
-static NOTIFY_EDITOR_HWND: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_EDITOR_HWND: AtomicIsize = AtomicIsize::new(0);
 static SETTINGS_TOPMOST: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,10 +200,15 @@ impl SettingsState {
         }
     }
 
+    /// Store a change and pick up whatever the editor saved in the meantime.
+    fn change(&mut self, change: impl FnOnce(&mut AppSettings)) {
+        self.settings = self.settings.update(change);
+    }
+
     fn notify_all(&self) {
         notify_tray_settings_changed();
         crate::pin::notify_pins_settings_changed();
-        let target = NOTIFY_EDITOR_HWND.load(Ordering::SeqCst) as HWND;
+        let target = ACTIVE_EDITOR_HWND.load(Ordering::SeqCst) as HWND;
         if !target.is_null() {
             unsafe {
                 if IsWindow(target) != 0 {
@@ -1802,12 +1807,17 @@ fn monitor_work_height_for_hwnd(hwnd: HWND) -> i32 {
     }
 }
 
-pub fn open_settings_window(notify_hwnd: Option<isize>) {
-    open_settings_window_topmost(notify_hwnd, false);
+/// The open editor hears about every settings change, no matter where Settings was opened from.
+pub fn editor_opened(hwnd: HWND) {
+    ACTIVE_EDITOR_HWND.store(hwnd as isize, Ordering::SeqCst);
 }
 
-pub fn open_settings_window_topmost(notify_hwnd: Option<isize>, topmost: bool) {
-    NOTIFY_EDITOR_HWND.store(notify_hwnd.unwrap_or(0), Ordering::SeqCst);
+pub fn editor_closed(hwnd: HWND) {
+    let _ =
+        ACTIVE_EDITOR_HWND.compare_exchange(hwnd as isize, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+pub fn open_settings_window(topmost: bool) {
     SETTINGS_TOPMOST.store(topmost, Ordering::SeqCst);
 
     let existing = ACTIVE_SETTINGS_HWND.load(Ordering::SeqCst) as HWND;
@@ -1992,6 +2002,12 @@ unsafe extern "system" fn settings_wndproc(
                 }
                 0
             }
+            WM_SETFOCUS => {
+                // The editor may have saved a tool, colour or style while this window was behind.
+                st.settings = AppSettings::load();
+                st.request_repaint(hwnd);
+                0
+            }
             WM_APP_HOTKEY_STATUS => {
                 st.request_repaint(hwnd);
                 0
@@ -2027,17 +2043,16 @@ unsafe extern "system" fn settings_wndproc(
                             return 0;
                         }
                         st.dup_warning = None;
-                        match slot {
+                        st.change(|s| match slot {
                             HotkeySlot::Capture => {
-                                st.settings.hotkey_mods = mods;
-                                st.settings.hotkey_vk = vk;
+                                s.hotkey_mods = mods;
+                                s.hotkey_vk = vk;
                             }
                             HotkeySlot::Pin => {
-                                st.settings.pin_hotkey_mods = mods;
-                                st.settings.pin_hotkey_vk = vk;
+                                s.pin_hotkey_mods = mods;
+                                s.pin_hotkey_vk = vk;
                             }
-                        }
-                        st.settings.save();
+                        });
                         st.recording_hotkey = None;
                         st.notify_all();
                         st.request_repaint(hwnd);
@@ -2098,8 +2113,7 @@ unsafe extern "system" fn settings_wndproc(
                         SettingAction::ChangeFolder => {
                             let title = st.settings.language.strings().row_save_folder;
                             if let Some(picked) = pick_folder(hwnd, title) {
-                                st.settings.save_dir = picked.to_string_lossy().to_string();
-                                st.settings.save();
+                                st.change(|s| s.save_dir = picked.to_string_lossy().to_string());
                                 st.notify_all();
                                 st.request_repaint(hwnd);
                             }
@@ -2125,8 +2139,10 @@ unsafe extern "system" fn settings_wndproc(
                                 return 0;
                             }
                             st.dup_warning = None;
-                            st.settings.hotkey_mods = DEFAULT_HOTKEY_MODS;
-                            st.settings.hotkey_vk = DEFAULT_HOTKEY_VK;
+                            st.change(|s| {
+                                s.hotkey_mods = DEFAULT_HOTKEY_MODS;
+                                s.hotkey_vk = DEFAULT_HOTKEY_VK;
+                            });
                         }
                         SettingAction::ResetHotkey(HotkeySlot::Pin) => {
                             if st.settings.hotkey_vk != 0
@@ -2138,11 +2154,13 @@ unsafe extern "system" fn settings_wndproc(
                                 return 0;
                             }
                             st.dup_warning = None;
-                            st.settings.pin_hotkey_mods = DEFAULT_PIN_HOTKEY_MODS;
-                            st.settings.pin_hotkey_vk = DEFAULT_PIN_HOTKEY_VK;
+                            st.change(|s| {
+                                s.pin_hotkey_mods = DEFAULT_PIN_HOTKEY_MODS;
+                                s.pin_hotkey_vk = DEFAULT_PIN_HOTKEY_VK;
+                            });
                         }
-                        SettingAction::SetLanguage(l) => st.settings.language = l,
-                        SettingAction::SetInlineOverlay(v) => st.settings.inline_overlay = v,
+                        SettingAction::SetLanguage(l) => st.change(|s| s.language = l),
+                        SettingAction::SetInlineOverlay(v) => st.change(|s| s.inline_overlay = v),
                         SettingAction::ToggleAutostart => {
                             let next = !st.autostart_on;
                             if set_autostart_enabled(next).is_ok() {
@@ -2151,30 +2169,28 @@ unsafe extern "system" fn settings_wndproc(
                             st.request_repaint(hwnd);
                             return 0;
                         }
-                        SettingAction::SetAccent(a) => st.settings.accent = a,
+                        SettingAction::SetAccent(a) => st.change(|s| s.accent = a),
                         SettingAction::PickPaletteColor(i) => {
-                            if i < st.settings.palette.len()
-                                && let Some(picked) = pick_custom_color(
-                                    hwnd,
-                                    st.settings.palette[i],
-                                    &st.settings.palette,
-                                )
+                            // Copied: the settings are read again when this window gets focus back.
+                            let palette = st.settings.palette;
+                            if i < palette.len()
+                                && let Some(picked) = pick_custom_color(hwnd, palette[i], &palette)
                             {
-                                st.settings.palette[i] = picked;
-                                st.settings.save();
+                                st.change(|s| s.palette[i] = picked);
                                 st.notify_all();
                                 st.request_repaint(hwnd);
                             }
                             return 0;
                         }
                         SettingAction::ResetPalette => {
-                            st.settings.palette = Rgba::PALETTE;
+                            st.change(|s| s.palette = Rgba::PALETTE);
                         }
                         SettingAction::ToggleAutoSaveOnCopy => {
-                            st.settings.auto_save_on_copy = !st.settings.auto_save_on_copy;
+                            let on = !st.settings.auto_save_on_copy;
+                            st.change(|s| s.auto_save_on_copy = on);
                         }
                         SettingAction::SetAutoCleanDays(days) => {
-                            st.settings.auto_clean_days = days;
+                            st.change(|s| s.auto_clean_days = days);
                             if days > 0 {
                                 let dir = st.settings.resolved_save_dir();
                                 std::thread::spawn(move || {
@@ -2182,35 +2198,37 @@ unsafe extern "system" fn settings_wndproc(
                                 });
                             }
                         }
-                        SettingAction::SetArrowStyle(a) => st.settings.arrow_style = a,
-                        SettingAction::SetShapeStyle(sh) => st.settings.shape_style = sh,
-                        SettingAction::SetTextStyle(t) => st.settings.text_style = t,
-                        SettingAction::SetStrokeSize(sz) => st.settings.stroke_size = sz,
-                        SettingAction::SetCloudMode(m) => st.settings.cloud_mode = m,
-                        SettingAction::SetCloudArc(c) => st.settings.cloud_arc = c,
+                        SettingAction::SetArrowStyle(a) => st.change(|s| s.arrow_style = a),
+                        SettingAction::SetShapeStyle(sh) => st.change(|s| s.shape_style = sh),
+                        SettingAction::SetTextStyle(t) => st.change(|s| s.text_style = t),
+                        SettingAction::SetStrokeSize(sz) => st.change(|s| s.stroke_size = sz),
+                        SettingAction::SetCloudMode(m) => st.change(|s| s.cloud_mode = m),
+                        SettingAction::SetCloudArc(c) => st.change(|s| s.cloud_arc = c),
                         SettingAction::ToggleCloudNote => {
-                            st.settings.cloud_note = !st.settings.cloud_note;
+                            let on = !st.settings.cloud_note;
+                            st.change(|s| s.cloud_note = on);
                         }
-                        SettingAction::SetTextScale(p) => st.settings.text_scale = p,
-                        SettingAction::SetCornerRadius(r) => st.settings.corner_radius = r,
+                        SettingAction::SetTextScale(p) => st.change(|s| s.text_scale = p),
+                        SettingAction::SetCornerRadius(r) => st.change(|s| s.corner_radius = r),
                         SettingAction::ToggleShadow => {
-                            st.settings.annotation_shadow = !st.settings.annotation_shadow;
+                            let on = !st.settings.annotation_shadow;
+                            st.change(|s| s.annotation_shadow = on);
                         }
                         SettingAction::ToggleUsePrtSc => {
-                            st.settings.use_prtsc = !st.settings.use_prtsc;
+                            let on = !st.settings.use_prtsc;
+                            st.change(|s| s.use_prtsc = on);
                         }
                         SettingAction::SetFrame(opt) => match opt {
-                            Some(p) => {
-                                st.settings.frame_enabled = true;
-                                st.settings.default_frame = p;
-                            }
-                            None => st.settings.frame_enabled = false,
+                            Some(p) => st.change(|s| {
+                                s.frame_enabled = true;
+                                s.default_frame = p;
+                            }),
+                            None => st.change(|s| s.frame_enabled = false),
                         },
                         SettingAction::ResetAll => {
-                            st.settings = AppSettings::default();
+                            st.change(|s| *s = AppSettings::default());
                         }
                     }
-                    st.settings.save();
                     st.notify_all();
                     st.request_repaint(hwnd);
                 } else if st.recording_hotkey.is_some() {

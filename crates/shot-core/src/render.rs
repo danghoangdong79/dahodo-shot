@@ -2344,7 +2344,10 @@ mod tests {
         let mid = elbow_mid_handle(PointF::new(20.0, 30.0), PointF::new(220.0, 130.0), None);
         assert!((mid.x - 120.0).abs() < 0.5 && (mid.y - 80.0).abs() < 0.5);
         assert!(elbow.hit_test(mid, 14.0));
-        assert_eq!(elbow.hit_test_handle(mid, 12.0), Some(HandleKind::ArrowMid));
+        assert_eq!(
+            elbow.hit_test_handle(mid, 12.0, &SPACE),
+            Some(HandleKind::ArrowMid)
+        );
 
         elbow.drag_handle(HandleKind::ArrowMid, PointF::new(170.0, 80.0), false);
         assert!(elbow.hit_test(PointF::new(170.0, 60.0), 14.0));
@@ -2435,7 +2438,7 @@ mod tests {
             ArrowStyle::Sleek,
         );
         assert_eq!(
-            arrow.hit_test_handle(mid_before, 12.0),
+            arrow.hit_test_handle(mid_before, 12.0, &SPACE),
             Some(HandleKind::ArrowMid)
         );
 
@@ -2576,6 +2579,108 @@ mod tests {
         );
     }
 
+    const SPACE: crate::model::HandleSpace = crate::model::HandleSpace {
+        unit: 1.0,
+        width: 1000.0,
+        height: 1000.0,
+    };
+
+    /// Grab the top of a shape and drag it to `to`, with Shift held.
+    fn turn(ann: &Annotation, to: PointF) -> Annotation {
+        let c = ann.rotation_center();
+        ann.dragged_around(PointF::new(c.x, c.y - 50.0), to, true).0
+    }
+
+    #[test]
+    fn rotation_knob_is_always_in_reach_and_never_in_the_way() {
+        use crate::model::{HandleKind, HandleSpace};
+        let boxed = |x, y, w, h, angle| Annotation::Rect {
+            rect: RectI { x, y, w, h },
+            angle,
+            color: Rgba::RED,
+            thickness: 3.0,
+            style: ShapeStyle::Rect,
+        };
+        let tri = |x: f32, y: f32| Annotation::Triangle {
+            points: [
+                PointF::new(x, y),
+                PointF::new(x + 200.0, y + 300.0),
+                PointF::new(x - 200.0, y + 300.0),
+            ],
+            color: Rgba::RED,
+            thickness: 3.0,
+        };
+        // Normal picture on a 200% screen, a huge one shown small, a small one at 100%.
+        for (unit, width, height) in [
+            (2.2, 2800.0, 1360.0),
+            (4.4, 5600.0, 2720.0),
+            (1.0, 700.0, 400.0),
+        ] {
+            let space = HandleSpace {
+                unit,
+                width,
+                height,
+            };
+            let rad = 12.0 * unit;
+            for ann in [
+                boxed(200, 150, 300, 200, 0.0),
+                boxed(200, 2, 300, 150, 0.0),
+                boxed(0, 0, width as i32, height as i32, 0.0),
+                boxed(200, 150, 300, 200, 0.6),
+                tri(350.0, 90.0),
+                tri(350.0, 1.0),
+            ] {
+                let (_, knob) = ann.rotate_handle_stem(&space).unwrap();
+                assert!(knob.x >= 0.0 && knob.x <= width, "{ann:?} {knob:?}");
+                assert!(knob.y >= 0.0 && knob.y <= height, "{ann:?} {knob:?}");
+                assert_eq!(
+                    ann.hit_test_handle(knob, rad, &space),
+                    Some(HandleKind::Rotate),
+                    "{ann:?} unit {unit}"
+                );
+            }
+            // The middle of the top edge moves the box, the tip of a triangle moves the tip.
+            let edge = PointF::new(350.0, 150.0);
+            assert_eq!(
+                boxed(200, 150, 300, 200, 0.0).hit_test_handle(edge, rad, &space),
+                None
+            );
+            assert_eq!(
+                tri(350.0, 90.0).hit_test_handle(PointF::new(350.0, 90.0), rad, &space),
+                Some(HandleKind::Vertex(0))
+            );
+        }
+    }
+
+    #[test]
+    fn grabbing_the_knob_does_not_jump_and_a_full_circle_ends_straight() {
+        let rect = Annotation::Rect {
+            rect: RectI {
+                x: 100,
+                y: 100,
+                w: 120,
+                h: 60,
+            },
+            angle: 0.5,
+            color: Rgba::RED,
+            thickness: 3.0,
+            style: ShapeStyle::Rect,
+        };
+        let angle = |a: &Annotation| match a {
+            Annotation::Rect { angle, .. } => *angle,
+            _ => panic!("expected Rect"),
+        };
+        // Knob below the box: the angle must start where it was, not half a turn away.
+        let below = PointF::new(170.0, 220.0);
+        assert!((angle(&rect.dragged_around(below, below, false).0) - 0.5).abs() < 1e-4);
+
+        let mut a = rect.rotated_by(rect.rotation_center(), -0.5);
+        for _ in 0..4 {
+            a = a.rotated_by(a.rotation_center(), std::f32::consts::FRAC_PI_2);
+        }
+        assert!(angle(&a).abs() < 1e-4);
+    }
+
     #[test]
     fn rotated_rect_path_and_triangle_interact_and_render() {
         use crate::model::HandleKind;
@@ -2592,7 +2697,7 @@ mod tests {
             style: ShapeStyle::FilledBox,
         };
         let c = PointF::new(160.0, 130.0);
-        rect.drag_handle(HandleKind::Rotate, PointF::new(260.0, 130.0), true);
+        rect = turn(&rect, PointF::new(260.0, 130.0));
         let Annotation::Rect {
             angle,
             rect: base_r,
@@ -2681,12 +2786,12 @@ mod tests {
             thickness: 3.0,
             arc_size: CloudArcSize::Medium,
         };
-        cloud.drag_handle(HandleKind::Rotate, PointF::new(240.0, 90.0), true);
+        cloud = turn(&cloud, PointF::new(240.0, 90.0));
         assert!(
             matches!(cloud, Annotation::Cloud { angle, .. } if (angle - std::f32::consts::FRAC_PI_2).abs() < 0.02)
         );
         assert!(cloud.hit_test(PointF::new(150.0, 90.0), 4.0));
-        assert!(cloud.rotate_handle_stem().is_some());
+        assert!(cloud.rotate_handle_stem(&SPACE).is_some());
 
         let mut hl = Annotation::Highlight {
             rect: RectI {
@@ -2698,10 +2803,10 @@ mod tests {
             angle: 0.0,
             color: Rgba::AMBER,
         };
-        hl.drag_handle(HandleKind::Rotate, PointF::new(340.0, 80.0), true);
+        hl = turn(&hl, PointF::new(340.0, 80.0));
         assert!(hl.hit_test(PointF::new(250.0, 120.0), 4.0));
         assert!(!hl.hit_test(PointF::new(295.0, 80.0), 2.0));
-        assert!(hl.rotate_handle_stem().is_some());
+        assert!(hl.rotate_handle_stem(&SPACE).is_some());
 
         let mut blur = Annotation::Blur {
             rect: RectI {
@@ -2714,12 +2819,12 @@ mod tests {
             block_size: 12,
         };
         // Rotate 45° around (160, 140)
-        blur.drag_handle(HandleKind::Rotate, PointF::new(220.0, 80.0), true);
+        blur = turn(&blur, PointF::new(220.0, 80.0));
         assert!(
             matches!(blur, Annotation::Blur { angle, .. } if (angle - std::f32::consts::FRAC_PI_4).abs() < 0.02)
         );
         assert!(blur.hit_test(PointF::new(160.0, 140.0), 2.0));
-        assert!(blur.rotate_handle_stem().is_some());
+        assert!(blur.rotate_handle_stem(&SPACE).is_some());
 
         let mut blur_doc = Document::new(ImageBuf::new_solid(340, 260, base_bg));
         blur_doc.beautify.enabled = false;
@@ -2775,8 +2880,12 @@ mod tests {
         };
         for ann in [&tri, &path, &cf, &pen] {
             assert!(ann.is_point_rotatable());
-            assert!(ann.rotate_handle_stem().is_some());
-            assert!(ann.handles().iter().any(|(k, _)| *k == HandleKind::Rotate));
+            assert!(ann.rotate_handle_stem(&SPACE).is_some());
+            assert!(
+                ann.handles(&SPACE)
+                    .iter()
+                    .any(|(k, _)| *k == HandleKind::Rotate)
+            );
             let (bx, by, bw, bh) = ann.bounds();
             let c = PointF::new(bx + bw * 0.5, by + bh * 0.5);
             let rot = ann.rotated_by(c, std::f32::consts::FRAC_PI_2);

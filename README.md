@@ -132,7 +132,7 @@ Checked in December 2026 against the [Snipping Tool](https://support.microsoft.c
 |---|---|
 | Right-click a tool or a placed shape | Change its style |
 | Right-click a colour | Pick any colour for that slot |
-| Drag the rotate knob above any shape | Rotate freely (hold `Shift` for 15° snap; double-click to reset box shapes to 0°) |
+| Drag the rotate knob on any shape | Rotate freely (hold `Shift` for 15° snap; double-click to reset box shapes to 0°) |
 | Path arrow / Triangle | Click vertices (`Shift` for 45°, `Backspace` to undo vertex, double-click / right-click / `Enter` to finish) |
 | Hold `Shift` while drawing | 45° arrows, squares and circles, smoother pen |
 | Draw a cloud, then just type | Note with an arrow that follows the cloud (`Esc` to skip) |

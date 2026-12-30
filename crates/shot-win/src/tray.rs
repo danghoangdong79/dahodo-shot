@@ -290,7 +290,7 @@ unsafe extern "system" fn tray_wndproc(
                 match wparam & 0xFFFF {
                     ID_CAPTURE => run_capture_flow(),
                     ID_PIN_CLIPBOARD => pin_clipboard_flow(),
-                    ID_SETTINGS => open_settings_window(None),
+                    ID_SETTINGS => open_settings_window(false),
                     ID_FOLDER => {
                         let dir = AppSettings::load().resolved_save_dir();
                         let _ = std::fs::create_dir_all(&dir);

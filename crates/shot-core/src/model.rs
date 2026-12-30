@@ -300,14 +300,33 @@ pub fn rect_corners_rotated(rect: RectI, angle: f32) -> [PointF; 4] {
     raw.map(|p| rotate_point(p, c, angle))
 }
 
-/// Position of the rotation knob sitting just above the rotated rectangle's top edge.
-pub fn rect_rotate_handle_pos(rect: RectI, angle: f32) -> PointF {
-    let c = rect_center(rect);
-    let top_mid = PointF::new(c.x, rect.y as f32 - 30.0);
-    if angle.abs() < 1e-4 {
-        top_mid
-    } else {
-        rotate_point(top_mid, c, angle)
+/// Where control handles may go: `unit` is one screen unit in picture pixels, so handles keep the
+/// same distance on screen at every zoom, and `width` x `height` is the picture, outside of which
+/// nothing can be clicked.
+#[derive(Clone, Copy, Debug)]
+pub struct HandleSpace {
+    pub unit: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl HandleSpace {
+    /// Edge of the shape to rotation knob. Twice the 12 unit grab radius, so the edge and a
+    /// triangle's tip stay free.
+    const KNOB_GAP: f32 = 24.0;
+    /// Kept clear along the border, where the capture region has its own handles.
+    const KNOB_MARGIN: f32 = 10.0;
+
+    fn has_room(&self, p: PointF) -> bool {
+        let m = Self::KNOB_MARGIN * self.unit;
+        p.x >= m && p.y >= m && p.x <= self.width - m && p.y <= self.height - m
+    }
+
+    fn clamp(&self, p: PointF) -> PointF {
+        PointF::new(
+            p.x.clamp(0.0, self.width.max(0.0)),
+            p.y.clamp(0.0, self.height.max(0.0)),
+        )
     }
 }
 
@@ -1268,7 +1287,20 @@ impl Annotation {
     }
 
     /// List interactive control handles in source coordinates for this annotation.
-    pub fn handles(&self) -> Vec<(HandleKind, PointF)> {
+    pub fn handles(&self, space: &HandleSpace) -> Vec<(HandleKind, PointF)> {
+        let mut hs = self.shape_handles(space);
+        if let Some((_, knob)) = self.rotate_handle_stem(space) {
+            hs.push((HandleKind::Rotate, knob));
+        }
+        hs
+    }
+
+    fn shape_handles(&self, space: &HandleSpace) -> Vec<(HandleKind, PointF)> {
+        // Delete button beside the top right corner, never outside the picture.
+        let corner = |x: f32, y: f32| {
+            let off = 12.0 * space.unit;
+            space.clamp(PointF::new(x + off, y - off))
+        };
         match self {
             Self::Arrow {
                 start,
@@ -1294,7 +1326,6 @@ impl Annotation {
                     (HandleKind::RectTR, tr),
                     (HandleKind::RectBL, bl),
                     (HandleKind::RectBR, br),
-                    (HandleKind::Rotate, rect_rotate_handle_pos(*rect, *angle)),
                 ]
             }
             Self::Path { points, .. } => {
@@ -1304,8 +1335,7 @@ impl Annotation {
                     .enumerate()
                     .map(|(i, p)| (HandleKind::Vertex(i), *p))
                     .collect();
-                hs.push((HandleKind::Rotate, PointF::new(x + w * 0.5, y - 28.0)));
-                hs.push((HandleKind::DeleteBtn, PointF::new(x + w + 12.0, y - 12.0)));
+                hs.push((HandleKind::DeleteBtn, corner(x + w, y)));
                 hs
             }
             Self::Triangle { points, .. } => {
@@ -1314,8 +1344,7 @@ impl Annotation {
                     (HandleKind::Vertex(0), points[0]),
                     (HandleKind::Vertex(1), points[1]),
                     (HandleKind::Vertex(2), points[2]),
-                    (HandleKind::Rotate, PointF::new(x + w * 0.5, y - 28.0)),
-                    (HandleKind::DeleteBtn, PointF::new(x + w + 12.0, y - 12.0)),
+                    (HandleKind::DeleteBtn, corner(x + w, y)),
                 ]
             }
             Self::Text { pos, pill_w, .. } => vec![(
@@ -1330,10 +1359,7 @@ impl Annotation {
             }
             Self::Pen { .. } => {
                 let (x, y, w, _) = self.bounds();
-                vec![
-                    (HandleKind::Rotate, PointF::new(x + w * 0.5, y - 28.0)),
-                    (HandleKind::DeleteBtn, PointF::new(x + w, y)),
-                ]
+                vec![(HandleKind::DeleteBtn, PointF::new(x + w, y))]
             }
             Self::CloudFreehand { .. } => {
                 let (x, y, w, h) = self.bounds();
@@ -1342,39 +1368,66 @@ impl Annotation {
                     (HandleKind::DeleteBtn, PointF::new(x + w, y)),
                     (HandleKind::RectBL, PointF::new(x, y + h)),
                     (HandleKind::RectBR, PointF::new(x + w, y + h)),
-                    (HandleKind::Rotate, PointF::new(x + w * 0.5, y - 28.0)),
                 ]
             }
         }
     }
 
     /// Connector stem `(base, knob)` for the rotation handle of any rotatable annotation.
-    pub fn rotate_handle_stem(&self) -> Option<(PointF, PointF)> {
-        match self {
+    ///
+    /// Above the shape when there is room, else below it, else inside its top edge.
+    pub fn rotate_handle_stem(&self, space: &HandleSpace) -> Option<(PointF, PointF)> {
+        let (y0, y1, angle) = match self {
             Self::Rect { rect, angle, .. }
             | Self::Cloud { rect, angle, .. }
             | Self::Blur { rect, angle, .. }
             | Self::Highlight { rect, angle, .. } => {
-                let c = rect_center(*rect);
-                let top_mid = if angle.abs() < 1e-4 {
-                    PointF::new(c.x, rect.y as f32)
-                } else {
-                    rotate_point(PointF::new(c.x, rect.y as f32), c, *angle)
-                };
-                Some((top_mid, rect_rotate_handle_pos(*rect, *angle)))
+                (rect.y as f32, (rect.y + rect.h) as f32, *angle)
             }
-            Self::Triangle { .. }
-            | Self::Path { .. }
-            | Self::CloudFreehand { .. }
-            | Self::Pen { .. } => {
-                let (x, y, w, _) = self.bounds();
-                Some((
-                    PointF::new(x + w * 0.5, y),
-                    PointF::new(x + w * 0.5, y - 28.0),
-                ))
+            _ if self.is_point_rotatable() => {
+                let (_, y, _, h) = self.bounds();
+                (y, y + h, 0.0)
             }
-            _ => None,
+            _ => return None,
+        };
+        let c = self.rotation_center();
+        let gap = HandleSpace::KNOB_GAP * space.unit;
+        let at = |y: f32| rotate_point(PointF::new(c.x, y), c, angle);
+        for (base, knob) in [(y0, y0 - gap), (y1, y1 + gap), (y0, y0 + gap)] {
+            if space.has_room(at(knob)) {
+                return Some((at(base), at(knob)));
+            }
         }
+        Some((at(y0), space.clamp(at(y0 + gap))))
+    }
+
+    pub fn rotation_center(&self) -> PointF {
+        match self {
+            Self::Rect { rect, .. }
+            | Self::Cloud { rect, .. }
+            | Self::Blur { rect, .. }
+            | Self::Highlight { rect, .. } => rect_center(*rect),
+            _ => {
+                let (x, y, w, h) = self.bounds();
+                PointF::new(x + w * 0.5, y + h * 0.5)
+            }
+        }
+    }
+
+    /// Turn the shape as if it was grabbed at `from` and dragged to `to`. Call it on the shape as
+    /// it was at the start of the drag; also returns the turn in radians.
+    pub fn dragged_around(&self, from: PointF, to: PointF, shift: bool) -> (Self, f32) {
+        let c = self.rotation_center();
+        let dir = |p: PointF| (p.y - c.y).atan2(p.x - c.x);
+        let start = match self {
+            Self::Rect { angle, .. }
+            | Self::Cloud { angle, .. }
+            | Self::Blur { angle, .. }
+            | Self::Highlight { angle, .. } => *angle,
+            _ => 0.0,
+        };
+        let turn = snap_rotation_angle(start + dir(to) - dir(from), shift) - start;
+        (self.rotated_by(c, turn), turn)
     }
 
     /// True for shapes whose rotation is applied directly to world-space vertices.
@@ -1395,7 +1448,11 @@ impl Annotation {
             Self::Rect { angle, .. }
             | Self::Cloud { angle, .. }
             | Self::Blur { angle, .. }
-            | Self::Highlight { angle, .. } => *angle += delta,
+            | Self::Highlight { angle, .. } => {
+                // Stay within half a turn, so a full circle is exactly "not rotated" again.
+                use std::f32::consts::{PI, TAU};
+                *angle = (*angle + delta + PI).rem_euclid(TAU) - PI;
+            }
             Self::Triangle { points, .. } => {
                 for p in points.iter_mut() {
                     *p = rotate_point(*p, center, delta);
@@ -1413,13 +1470,14 @@ impl Annotation {
         out
     }
 
-    pub fn hit_test_handle(&self, pt: PointF, rad: f32) -> Option<HandleKind> {
-        for (kind, pos) in self.handles() {
-            if pos.dist(pt) <= rad {
-                return Some(kind);
-            }
-        }
-        None
+    /// The handle under the pointer; on a small shape, the closest of those in reach.
+    pub fn hit_test_handle(&self, pt: PointF, rad: f32, space: &HandleSpace) -> Option<HandleKind> {
+        self.handles(space)
+            .into_iter()
+            .map(|(kind, pos)| (kind, pos.dist(pt)))
+            .filter(|(_, d)| *d <= rad)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(kind, _)| kind)
     }
 
     pub fn drag_handle(&mut self, kind: HandleKind, pt: PointF, shift: bool) {
@@ -1496,17 +1554,6 @@ impl Annotation {
                 } else {
                     *ctrl = Some(ctrl_from_curve_mid(*start, *end, pt));
                 }
-            }
-            (
-                Self::Rect { rect, angle, .. }
-                | Self::Cloud { rect, angle, .. }
-                | Self::Blur { rect, angle, .. }
-                | Self::Highlight { rect, angle, .. },
-                HandleKind::Rotate,
-            ) => {
-                let c = rect_center(*rect);
-                let raw = (pt.y - c.y).atan2(pt.x - c.x) + std::f32::consts::FRAC_PI_2;
-                *angle = snap_rotation_angle(raw, shift);
             }
             (Self::Path { points, .. }, HandleKind::Vertex(i)) => {
                 if i < points.len() {
