@@ -8,7 +8,8 @@ use shot_core::{
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+
+use crate::shell_dialogs::keep_winrt_loaded;
 
 /// Dark screenshots are inverted and stretched to dark-on-light, which OCR reads far better.
 fn prepare_ocr_image(img: &ImageBuf) -> Option<ImageBuf> {
@@ -42,8 +43,7 @@ struct Reader {
 
 impl Reader {
     fn new() -> Result<Self, String> {
-        // Worker threads start without an apartment; "already initialised" is fine.
-        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        keep_winrt_loaded();
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()
             .map_err(|e| format!("Windows OCR unavailable: {e}"))?;
         let max_side = OcrEngine::MaxImageDimension().unwrap_or(2600);
@@ -172,4 +172,26 @@ pub fn scan_column(img: &ImageBuf, at: (i32, i32)) -> Result<Vec<(SensitiveKind,
         .into_iter()
         .map(|r| (SensitiveKind::Figure, r))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every Auto-Redact runs on a new thread, so Windows must not unload between two of them.
+    #[test]
+    fn ocr_works_again_on_a_new_thread() {
+        for _ in 0..3 {
+            std::thread::spawn(|| {
+                let img = ImageBuf::from_rgba(200, 80, vec![255; 200 * 80 * 4]);
+                // Some Windows editions have no OCR language installed.
+                if let Ok(reader) = Reader::new() {
+                    reader.read(&img).expect("OCR result");
+                }
+            })
+            .join()
+            .expect("OCR thread");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
 }

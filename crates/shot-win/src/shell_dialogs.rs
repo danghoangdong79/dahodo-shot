@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use shot_core::Rgba;
-use windows_sys::Win32::Foundation::HWND;
+use windows::ApplicationModel::{StartupTask, StartupTaskState};
+use windows::core::HSTRING;
+use windows_sys::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, HWND};
+use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows_sys::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    COINIT_APARTMENTTHREADED, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
@@ -21,7 +24,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FO_DELETE, FOF_ALLOWUNDO,
     FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHBrowseForFolderW, SHFILEOPSTRUCTW,
-    SHFileOperationW, SHGetPathFromIDListW,
+    SHFileOperationW, SHGetPathFromIDListW, ShellExecuteW,
 };
 
 use crate::icon::wide;
@@ -186,8 +189,57 @@ pub fn cleanup_old_captures(dir: &Path, max_age_days: u32) -> usize {
 const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "DahodoShot";
 
-/// Check if `DahodoShot` is registered in `HKCU\...\Run` for automatic startup on sign-in.
+/// Call before using WinRT on a worker thread. If only that thread had started COM, Windows would
+/// unload everything when the thread ends, and the next call would crash on a cached pointer.
+pub fn keep_winrt_loaded() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut cookie = std::ptr::null_mut();
+        unsafe { CoIncrementMTAUsage(&mut cookie) };
+    });
+}
+
+/// `TaskId` of the startup task in `packaging/store/AppxManifest.xml`.
+const STARTUP_TASK_ID: &str = "DahodoShotStartup";
+
+/// True for the Microsoft Store build. Windows keeps the registry writes of a packaged app
+/// private, so a `Run` value would never start it: it has to use its startup task.
+pub fn is_packaged() -> bool {
+    let mut len = 0u32;
+    unsafe {
+        GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE
+    }
+}
+
+/// Read the startup task of the package, after turning it on or off if `change` says so.
+fn startup_task(change: Option<bool>) -> Result<StartupTaskState, String> {
+    // Waiting on WinRT would block a window thread, so it gets a thread of its own.
+    let work = move || -> windows::core::Result<StartupTaskState> {
+        let task = StartupTask::GetAsync(&HSTRING::from(STARTUP_TASK_ID))?.get()?;
+        match change {
+            Some(true) => task.RequestEnableAsync()?.get(),
+            Some(false) => {
+                task.Disable()?;
+                task.State()
+            }
+            None => task.State(),
+        }
+    };
+    keep_winrt_loaded();
+    std::thread::spawn(work)
+        .join()
+        .map_err(|_| "startup task thread failed".to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// Is the app set to start on sign-in (startup task of the package, or `HKCU\...\Run`)?
 pub fn is_autostart_enabled() -> bool {
+    if is_packaged() {
+        return matches!(
+            startup_task(None),
+            Ok(StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
+        );
+    }
     let subkey = wide(RUN_REG_PATH);
     let val_name = wide(RUN_VALUE_NAME);
     unsafe {
@@ -220,7 +272,24 @@ pub fn is_autostart_enabled() -> bool {
 
 /// Enable or disable `Start with Windows` via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 /// pointing to the current executable path (portable single-exe friendly, zero admin required).
+/// The Store build uses its startup task instead.
 pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
+    if is_packaged() {
+        // Once turned off in Windows, only the user can turn it on again, and only there.
+        if startup_task(Some(enable))? == StartupTaskState::DisabledByUser && enable {
+            unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    wide("open").as_ptr(),
+                    wide("ms-settings:startupapps").as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                );
+            }
+        }
+        return Ok(());
+    }
     let subkey = wide(RUN_REG_PATH);
     let val_name = wide(RUN_VALUE_NAME);
     unsafe {

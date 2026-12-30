@@ -1,0 +1,48 @@
+name: Store package
+
+# Builds the MSIX for the Microsoft Store. It does not submit anything.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "packaging/store/**"
+      - ".github/workflows/store.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  msix:
+    name: Build & test MSIX (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Build release binary
+        run: cargo build --release -p shot-win
+
+      # Partner Center → Product identity, saved as repository variables. Empty: test identity.
+      - name: Pack MSIX
+        shell: pwsh
+        env:
+          STORE_NAME: ${{ vars.STORE_NAME }}
+          STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER }}
+          STORE_PUBLISHER_NAME: ${{ vars.STORE_PUBLISHER_NAME }}
+        run: >
+          ./packaging/store/build.ps1 -Exe target/release/dahodo-shot.exe -Out dist
+          -Name $env:STORE_NAME -Publisher $env:STORE_PUBLISHER -PublisherName $env:STORE_PUBLISHER_NAME
+
+      - name: Install and try the package
+        shell: powershell
+        run: ./packaging/store/test.ps1 -Out dist
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dahodo-shot-store-x64
+          path: |
+            dist/dahodo-shot-store-x64.msix
+            dist/settings.png

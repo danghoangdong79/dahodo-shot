@@ -183,6 +183,20 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(80));
             }
         }
+        // Used by the Store package test: `--autostart [on|off]`.
+        Some("--autostart") => {
+            if let Some(v) = args.get(1)
+                && let Err(e) = shell_dialogs::set_autostart_enabled(v == "on")
+            {
+                eprintln!("Autostart error: {e}");
+                std::process::exit(1);
+            }
+            println!(
+                "store={} autostart={}",
+                shell_dialogs::is_packaged(),
+                shell_dialogs::is_autostart_enabled()
+            );
+        }
         Some("--pin-clipboard") => {
             if let Some(img) = clipboard::read_image_from_clipboard() {
                 pin::open_pinned(img);

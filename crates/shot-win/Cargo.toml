@@ -14,6 +14,7 @@ path = "src/main.rs"
 shot-core = { path = "../shot-core" }
 tiny-skia = "0.11"
 windows = { version = "0.58", features = [
+    "ApplicationModel",
     "Foundation_Collections",
     "Foundation_Numerics",
     "Globalization",
@@ -36,6 +37,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",

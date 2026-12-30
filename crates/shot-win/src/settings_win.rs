@@ -2005,6 +2005,8 @@ unsafe extern "system" fn settings_wndproc(
             WM_SETFOCUS => {
                 // The editor may have saved a tool, colour or style while this window was behind.
                 st.settings = AppSettings::load();
+                // Start with Windows may have been changed in Windows Settings.
+                st.autostart_on = is_autostart_enabled();
                 st.request_repaint(hwnd);
                 0
             }

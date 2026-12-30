@@ -18,7 +18,8 @@ One 1.5 MB file. Works offline.</p>
   <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
   <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#shortcuts">Shortcuts</a> &nbsp;·&nbsp;
-  <a href="docs/ACCURACY.md">How accurate is it?</a>
+  <a href="docs/ACCURACY.md">How accurate is it?</a> &nbsp;·&nbsp;
+  <a href="CODE_SIGNING_POLICY.md">Code signing policy</a>
 </p>
 
 <img src="docs/images/demo.gif" alt="A quotation is captured. One click masks the Amount column, a second masks Unit price. A row is circled with a note, then the image is pasted into a chat" width="94%" />
@@ -88,7 +89,9 @@ One 1.5 MB file. Works offline.</p>
 Download [`dahodo-shot-windows-x64.exe`](https://github.com/danghoangdong79/dahodo-shot/releases/latest) and run it. There is no installer. To start it with Windows, turn on **Settings → General → Start with Windows**.
 
 > [!NOTE]
-> **Windows SmartScreen will probably warn you**, because the file is not code-signed yet. Releases are built by [GitHub Actions](.github/workflows/release.yml) from this source, with checksums in `SHA256SUMS.txt`. You can also [build it yourself](#build).
+> **Windows SmartScreen will probably warn you**, because the file is not code-signed yet. Releases are built by [GitHub Actions](.github/workflows/release.yml) from this source, with checksums in `SHA256SUMS.txt`. See our [Code signing policy](CODE_SIGNING_POLICY.md) and [third-party licenses](THIRD-PARTY-LICENSES.txt). You can also [build it yourself](#build).
+
+**Uninstall:** Turn off **Settings → General → Start with Windows**, quit from the system tray, and delete `dahodo-shot.exe` and `%APPDATA%\DahodoShot`.
 
 <details>
 <summary>Install from PowerShell</summary>
