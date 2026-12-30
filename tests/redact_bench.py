@@ -13,6 +13,8 @@ import tempfile
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
+sys.stdout.reconfigure(encoding="utf-8")  # sample text is Vietnamese
+
 SECRETS = [
     "OPENAI_API_KEY=sk-proj-9a8b7c6d5e4f3a2b1c0d9e8f",
     "DB_PASSWORD=Tr0ub4dor-39x",

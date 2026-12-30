@@ -3,6 +3,8 @@ Usage: python tests/size_bench.py <exe>"""
 import collections, concurrent.futures as cf, itertools, os, subprocess, sys, tempfile
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
+sys.stdout.reconfigure(encoding="utf-8")  # sample text is Vietnamese
+
 exe, out = os.path.abspath(sys.argv[1]), tempfile.mkdtemp()
 LINES = [
     "L3100*W600*H850mm", "L2950xW150xH2700mm", "KT: L1850xD450xH900mm", "Kích thước: 2400x600x2700mm",

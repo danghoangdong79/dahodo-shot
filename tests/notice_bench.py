@@ -4,6 +4,8 @@ All text is made up. Usage: python tests/notice_bench.py <exe> [folder for the p
 import concurrent.futures as cf, itertools, os, subprocess, sys, tempfile
 from PIL import Image, ImageDraw, ImageFont
 
+sys.stdout.reconfigure(encoding="utf-8")  # sample text is Vietnamese
+
 exe, out = os.path.abspath(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp()
 PRICES = {
     "quote": ["Hạng mục   SL   Đơn giá   Thành tiền", "Đèn âm trần 9W   20   185.000   3.700.000", "Ray nam châm 1m   12   420.000   5.040.000"],

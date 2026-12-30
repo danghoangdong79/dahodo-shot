@@ -13,6 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw, ImageFont
 
+sys.stdout.reconfigure(encoding="utf-8")  # sample text is Vietnamese
+
 EXE = os.path.abspath(sys.argv[1])
 OUT = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp()
 os.makedirs(OUT, exist_ok=True)

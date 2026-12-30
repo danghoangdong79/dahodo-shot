@@ -4,6 +4,8 @@ import itertools, os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+sys.stdout.reconfigure(encoding="utf-8")  # sample text is Vietnamese
+
 exe, out = os.path.abspath(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp()
 os.makedirs(out, exist_ok=True)
 random.seed(5)
