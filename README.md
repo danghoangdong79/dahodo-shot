@@ -6,7 +6,7 @@
 
 <p><strong>Send the quote, not the prices.</strong><br/>
 A Windows screenshot tool that hides prices, API keys, emails and phone numbers before you paste.<br/>
-One 1.4 MB file. Works offline.</p>
+One 1.5 MB file. Works offline.</p>
 
 <p>
   <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><img src="https://img.shields.io/github/v/release/danghoangdong79/dahodo-shot?style=flat-square&color=4ade80&label=Release" alt="Latest release" /></a>

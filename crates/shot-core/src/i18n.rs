@@ -340,7 +340,7 @@ static EN: Strings = Strings {
     row_key_tools: "Quick tools",
 
     about_tagline: "Lightweight native Rust screenshot studio for Windows 11",
-    about_stack: "100% Offline · Direct2D GPU + Acrylic · ~1.4 MB · MIT",
+    about_stack: "100% Offline · Direct2D GPU + Acrylic · ~1.5 MB · MIT",
     row_open_folder: "Captures folder",
     row_reset_all: "Reset settings",
 
@@ -492,7 +492,7 @@ static VI: Strings = Strings {
     row_key_tools: "Công cụ nhanh",
 
     about_tagline: "Chụp & chú thích màn hình Rust thuần cho Windows 11",
-    about_stack: "100% Ngoại tuyến · Direct2D GPU + Acrylic · ~1.4 MB · MIT",
+    about_stack: "100% Ngoại tuyến · Direct2D GPU + Acrylic · ~1.5 MB · MIT",
     row_open_folder: "Thư mục ảnh đã lưu",
     row_reset_all: "Khôi phục mặc định",
 
@@ -644,7 +644,7 @@ static ZH: Strings = Strings {
     row_key_tools: "快速工具",
 
     about_tagline: "Windows 11 原生 Rust 超轻量截图工具",
-    about_stack: "100% 离线 · Direct2D GPU + Acrylic · ~1.4 MB · MIT",
+    about_stack: "100% 离线 · Direct2D GPU + Acrylic · ~1.5 MB · MIT",
     row_open_folder: "截图文件夹",
     row_reset_all: "恢复默认设置",
 
@@ -796,7 +796,7 @@ static JA: Strings = Strings {
     row_key_tools: "クイックツール",
 
     about_tagline: "Windows 11 向け超軽量ネイティブ Rust スクリーンショット",
-    about_stack: "完全オフライン · Direct2D GPU + Acrylic · ~1.4 MB · MIT",
+    about_stack: "完全オフライン · Direct2D GPU + Acrylic · ~1.5 MB · MIT",
     row_open_folder: "保存フォルダ",
     row_reset_all: "設定をリセット",
 
