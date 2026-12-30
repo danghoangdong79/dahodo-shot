@@ -15,6 +15,7 @@ shot-core = { path = "../shot-core" }
 tiny-skia = "0.11"
 windows = { version = "0.58", features = [
     "ApplicationModel",
+    "ApplicationModel_Activation",
     "Foundation_Collections",
     "Foundation_Numerics",
     "Globalization",

@@ -24,15 +24,15 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, HTCLIENT, IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    ASFW_ANY, AllowSetForegroundWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
+    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HTCLIENT,
+    IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_USER,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::d2d::{
@@ -40,11 +40,16 @@ use crate::d2d::{
 };
 use crate::icon::{load_app_icon, wide};
 use crate::settings_win::open_settings_window;
-use crate::shell_dialogs::cleanup_old_captures;
+use crate::shell_dialogs::{
+    cleanup_old_captures, started_at_sign_in, windows_uses_prtsc, windows_uses_prtsc_by_default,
+};
 use crate::{pin_clipboard_flow, run_capture_flow};
 
 const WM_TRAY: u32 = WM_USER + 42;
 const WM_APP_TRAY_RELOAD: u32 = WM_APP + 13;
+/// Sent by a second start: the user opened the app again and wants to see something.
+const WM_APP_TRAY_SHOW: u32 = WM_APP + 16;
+const TRAY_CLASS: &str = "DahodoShotTrayHost";
 const HOTKEY_CUSTOM: i32 = 1;
 const HOTKEY_PRTSC: i32 = 2;
 const HOTKEY_PIN_CLIP: i32 = 3;
@@ -60,6 +65,45 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static CAPTURE_HOTKEY_BUSY: AtomicBool = AtomicBool::new(false);
 static PIN_HOTKEY_BUSY: AtomicBool = AtomicBool::new(false);
+static PRTSC_BUSY: AtomicBool = AtomicBool::new(false);
+/// PrtSc reached us once, so Windows does not keep it, whatever its version suggests.
+static PRTSC_ARRIVED: AtomicBool = AtomicBool::new(false);
+
+/// True when another app has registered PrtSc.
+pub fn prtsc_busy() -> bool {
+    PRTSC_BUSY.load(Ordering::SeqCst)
+}
+
+/// True when PrtSc opens the snipping tool of Windows instead of this app.
+pub fn prtsc_goes_to_windows() -> bool {
+    windows_uses_prtsc()
+        .unwrap_or_else(|| !PRTSC_ARRIVED.load(Ordering::SeqCst) && windows_uses_prtsc_by_default())
+}
+
+/// The shortcuts that really start a capture now, or `None` if the tray is not in this process.
+pub fn capture_keys(settings: &AppSettings) -> Option<String> {
+    if TRAY_HWND.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    let prtsc = settings.use_prtsc && !prtsc_busy() && !prtsc_goes_to_windows();
+    let custom = settings.hotkey_vk != 0 && !CAPTURE_HOTKEY_BUSY.load(Ordering::SeqCst);
+    let mut keys = Vec::new();
+    if prtsc {
+        keys.push("PrtSc".to_string());
+    }
+    if custom {
+        keys.push(format_hotkey(settings.hotkey_mods, settings.hotkey_vk));
+    }
+    Some(keys.join(" / "))
+}
+
+/// Start a capture as the tray menu does.
+pub fn request_capture() {
+    let hwnd = TRAY_HWND.load(Ordering::SeqCst) as HWND;
+    if !hwnd.is_null() {
+        unsafe { PostMessageW(hwnd, WM_COMMAND, ID_CAPTURE, 0) };
+    }
+}
 
 pub fn hotkey_busy_flags() -> (bool, bool) {
     (
@@ -112,6 +156,7 @@ unsafe fn apply_hotkeys_and_tip(hwnd: HWND, update_tip: bool) {
         } else {
             true
         };
+        PRTSC_BUSY.store(settings.use_prtsc && !prtsc_ok, Ordering::SeqCst);
         CAPTURE_HOTKEY_BUSY.store(settings.hotkey_vk != 0 && !cap_ok, Ordering::SeqCst);
         PIN_HOTKEY_BUSY.store(settings.pin_hotkey_vk != 0 && !pin_ok, Ordering::SeqCst);
         crate::settings_win::notify_settings_hotkey_status();
@@ -122,11 +167,9 @@ unsafe fn apply_hotkeys_and_tip(hwnd: HWND, update_tip: bool) {
             nid.hWnd = hwnd;
             nid.uID = 1;
             nid.uFlags = NIF_TIP;
-            let custom = format_hotkey(settings.hotkey_mods, settings.hotkey_vk);
-            let tip_str = if prtsc_ok {
-                format!("Dahodo Shot — PrtSc / {custom}")
-            } else {
-                format!("Dahodo Shot — {custom}")
+            let tip_str = match capture_keys(&settings) {
+                Some(keys) if !keys.is_empty() => format!("Dahodo Shot — {keys}"),
+                _ => "Dahodo Shot".to_string(),
             };
             let tip = wide(&tip_str);
             let n = tip.len().min(nid.szTip.len());
@@ -160,6 +203,11 @@ pub fn run_tray_loop() {
         let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
         if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(mutex);
+            let running = FindWindowW(wide(TRAY_CLASS).as_ptr(), std::ptr::null());
+            if !running.is_null() && !started_at_sign_in() {
+                AllowSetForegroundWindow(ASFW_ANY);
+                PostMessageW(running, WM_APP_TRAY_SHOW, 0, 0);
+            }
             return;
         }
 
@@ -174,7 +222,7 @@ pub fn run_tray_loop() {
         }
 
         let hinst = GetModuleHandleW(std::ptr::null());
-        let cls = wide("DahodoShotTrayHost");
+        let cls = wide(TRAY_CLASS);
         let app_icon = load_app_icon(32);
         let tray_icon = load_app_icon(16);
 
@@ -223,6 +271,10 @@ pub fn run_tray_loop() {
         apply_hotkeys_and_tip(hwnd, true);
         // Pre-warm Direct2D/DirectWrite factories on this tray thread for instant first capture.
         crate::d2d::warm_up();
+        // Opened by hand: the tray icon is often hidden, so show that it runs and with which key.
+        if !started_at_sign_in() {
+            open_settings_window(false);
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -263,11 +315,18 @@ unsafe extern "system" fn tray_wndproc(
         match msg {
             WM_HOTKEY => {
                 let id = wparam as i32;
+                if id == HOTKEY_PRTSC && !PRTSC_ARRIVED.swap(true, Ordering::SeqCst) {
+                    apply_hotkeys_and_tip(hwnd, true);
+                }
                 if id == HOTKEY_PRTSC || id == HOTKEY_CUSTOM {
                     run_capture_flow();
                 } else if id == HOTKEY_PIN_CLIP {
                     pin_clipboard_flow();
                 }
+                0
+            }
+            WM_APP_TRAY_SHOW => {
+                open_settings_window(false);
                 0
             }
             WM_APP_TRAY_RELOAD => {

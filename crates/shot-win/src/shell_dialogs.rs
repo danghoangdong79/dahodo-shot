@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use shot_core::Rgba;
-use windows::ApplicationModel::{StartupTask, StartupTaskState};
+use windows::ApplicationModel::Activation::ActivationKind;
+use windows::ApplicationModel::{AppInstance, StartupTask, StartupTaskState};
 use windows::core::HSTRING;
 use windows_sys::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, HWND};
 use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
@@ -14,8 +15,9 @@ use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, GetSaveFileNameW,
@@ -211,6 +213,99 @@ pub fn is_packaged() -> bool {
     }
 }
 
+/// Argument of the `Run` value, so that a start at sign-in can be told from one by hand.
+pub const STARTUP_ARG: &str = "--startup";
+
+/// Did Windows start this process at sign-in? Then it stays in the tray without a window.
+pub fn started_at_sign_in() -> bool {
+    if std::env::args().any(|a| a == STARTUP_ARG) {
+        return true;
+    }
+    if is_packaged() {
+        let work = || -> windows::core::Result<ActivationKind> {
+            AppInstance::GetActivatedEventArgs()?.Kind()
+        };
+        keep_winrt_loaded();
+        return matches!(
+            std::thread::spawn(work).join(),
+            Ok(Ok(ActivationKind::StartupTask))
+        );
+    }
+    // Versions up to 0.8.15 wrote the path alone. Add the argument, and stay quiet this once.
+    let old = std::env::current_exe().map(|exe| format!("\"{}\"", exe.to_string_lossy()));
+    let run = reg_string(HKEY_CURRENT_USER, RUN_REG_PATH, RUN_VALUE_NAME);
+    match (old, run) {
+        (Ok(old), Some(run)) if run.eq_ignore_ascii_case(&old) => {
+            let _ = set_autostart_enabled(true);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn reg_string(root: HKEY, key: &str, value: &str) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = size_of::<[u16; 1024]>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            root,
+            wide(key).as_ptr(),
+            wide(value).as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    let end = buf.iter().position(|&c| c == 0)?;
+    (rc == 0).then(|| String::from_utf16_lossy(&buf[..end]))
+}
+
+/// Does Windows open its own snipping tool on PrtSc? It then takes the key before anyone else,
+/// while `RegisterHotKey` still reports success. `None`: the user never touched the setting, so
+/// it depends on the Windows version.
+pub fn windows_uses_prtsc() -> Option<bool> {
+    let mut on = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide("Control Panel\\Keyboard").as_ptr(),
+            wide("PrintScreenKeyForSnippingEnabled").as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut on).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(on != 0)
+}
+
+/// Windows 11 turned that setting on by default during 22H2.
+pub fn windows_uses_prtsc_by_default() -> bool {
+    reg_string(
+        HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+        "CurrentBuildNumber",
+    )
+    .and_then(|b| b.parse::<u32>().ok())
+    .is_some_and(|b| b >= 22621)
+}
+
+/// Open a page of Windows Settings, such as `ms-settings:startupapps`.
+pub fn open_windows_settings(page: &str) {
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            wide("open").as_ptr(),
+            wide(page).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+    }
+}
+
 /// Read the startup task of the package, after turning it on or off if `change` says so.
 fn startup_task(change: Option<bool>) -> Result<StartupTaskState, String> {
     // Waiting on WinRT would block a window thread, so it gets a thread of its own.
@@ -277,16 +372,7 @@ pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
     if is_packaged() {
         // Once turned off in Windows, only the user can turn it on again, and only there.
         if startup_task(Some(enable))? == StartupTaskState::DisabledByUser && enable {
-            unsafe {
-                ShellExecuteW(
-                    std::ptr::null_mut(),
-                    wide("open").as_ptr(),
-                    wide("ms-settings:startupapps").as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    1,
-                );
-            }
+            open_windows_settings("ms-settings:startupapps");
         }
         return Ok(());
     }
@@ -306,7 +392,7 @@ pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
         }
         let res = if enable {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let cmd = format!("\"{}\"", exe.to_string_lossy());
+            let cmd = format!("\"{}\" {STARTUP_ARG}", exe.to_string_lossy());
             let cmd_w = wide(&cmd);
             let bytes = (cmd_w.len() * 2) as u32;
             let s_rc = RegSetValueExW(

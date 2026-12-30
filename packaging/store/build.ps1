@@ -17,7 +17,7 @@ $root = Resolve-Path "$PSScriptRoot/../.."
 $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\makeappx.exe" |
     Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1 -ExpandProperty DirectoryName
 
-# The Store refuses versions that start with 0, so 0.8.15 is packed as 1.8.15.0 and 1.0.0 as 2.0.0.0.
+# The Store refuses versions that start with 0, so 0.8.16 is packed as 1.8.16.0 and 1.0.0 as 2.0.0.0.
 $cargo = Select-String "$root/Cargo.toml" -Pattern '^version = "(\d+)\.(\d+)\.(\d+)"'
 $major, $minor, $patch = $cargo.Matches[0].Groups[1..3].Value
 $version = "$([int]$major + 1).$minor.$patch.0"

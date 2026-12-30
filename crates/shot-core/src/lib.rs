@@ -25,6 +25,6 @@ pub use redact::{SensitiveKind, classify_sensitive, find_sensitive};
 pub use render::{
     BackdropCache, build_cloud_scallops, build_freehand_cloud_scallops, draw_arrow_styled,
     draw_shape_styled, load_png, make_demo_document, note_radius, render_annotated, render_final,
-    render_final_cached, save_png,
+    render_final_cached, render_redacted, save_png, save_png_new,
 };
 pub use textseg::{TextRun, normalized_crop, segment_text};

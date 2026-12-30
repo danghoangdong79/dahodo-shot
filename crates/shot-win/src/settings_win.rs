@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use shot_core::{
     AccentColor, AppSettings, ArrowStyle, BackdropPreset, CloudArcSize, CloudMode,
     DEFAULT_HOTKEY_MODS, DEFAULT_HOTKEY_VK, DEFAULT_PIN_HOTKEY_MODS, DEFAULT_PIN_HOTKEY_VK,
-    Language, Rgba, ShapeStyle, StrokeSize, TextNoteStyle, format_hotkey,
+    Language, Rgba, ShapeStyle, Strings, StrokeSize, TextNoteStyle, format_hotkey,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -45,8 +45,8 @@ use crate::d2d::{
 };
 use crate::icon::{load_app_icon, wide};
 use crate::shell_dialogs::{
-    cleanup_old_captures, is_autostart_enabled, pick_custom_color, pick_folder,
-    set_autostart_enabled,
+    cleanup_old_captures, is_autostart_enabled, open_windows_settings, pick_custom_color,
+    pick_folder, set_autostart_enabled,
 };
 use crate::tray::notify_tray_settings_changed;
 
@@ -140,6 +140,8 @@ enum SettingAction {
     SetCornerRadius(f32),
     ToggleShadow,
     ToggleUsePrtSc,
+    OpenPrtScSetting,
+    CaptureNow,
     RecordHotkey(HotkeySlot),
     ResetHotkey(HotkeySlot),
     ResetAll,
@@ -159,6 +161,8 @@ struct SettingsState {
     d2d: D2dRenderer,
     settings: AppSettings,
     autostart_on: bool,
+    /// PrtSc is on here, but Windows opens its own snipping tool on it.
+    prtsc_lost: bool,
     tab: Tab,
     recording_hotkey: Option<HotkeySlot>,
     dup_warning: Option<HotkeySlot>,
@@ -175,9 +179,11 @@ struct SettingsState {
 
 impl SettingsState {
     fn new() -> Result<Self, String> {
+        let settings = AppSettings::load();
         Ok(Self {
             d2d: D2dRenderer::new()?,
-            settings: AppSettings::load(),
+            prtsc_lost: settings.use_prtsc && crate::tray::prtsc_goes_to_windows(),
+            settings,
             autostart_on: is_autostart_enabled(),
             tab: Tab::General,
             recording_hotkey: None,
@@ -448,6 +454,26 @@ impl SettingsState {
 
         match self.tab {
             Tab::General => {
+                if let Some(keys) = crate::tray::capture_keys(&self.settings) {
+                    let title = if keys.is_empty() {
+                        "Dahodo Shot".to_string()
+                    } else {
+                        tr.row_ready.replace("{key}", &keys)
+                    };
+                    y = self.draw_row_button(
+                        rx,
+                        y,
+                        cw_in,
+                        &title,
+                        tr.sub_ready,
+                        tr.btn_capture,
+                        SettingAction::CaptureNow,
+                    );
+                    if self.prtsc_lost {
+                        y = self.draw_prtsc_lost_row(rx, y, cw_in, tr);
+                    }
+                    y += 10.0 * s;
+                }
                 y = self.draw_section(rx, y, cw_in, tr.sec_language);
                 y = self.draw_row_segmented(
                     rx,
@@ -825,15 +851,20 @@ impl SettingsState {
             }
             Tab::Shortcuts => {
                 y = self.draw_section(rx, y, cw_in, tr.sec_capture_keys);
-                y = self.draw_row_toggle(
+                let prtsc_busy = crate::tray::prtsc_busy();
+                y = self.draw_row_toggle_warn(
                     rx,
                     y,
                     cw_in,
                     tr.row_prtsc,
-                    "",
+                    if prtsc_busy { tr.key_conflict_busy } else { "" },
+                    prtsc_busy,
                     self.settings.use_prtsc,
                     SettingAction::ToggleUsePrtSc,
                 );
+                if self.prtsc_lost {
+                    y = self.draw_prtsc_lost_row(rx, y, cw_in, tr);
+                }
 
                 let (cap_busy, pin_busy) = crate::tray::hotkey_busy_flags();
 
@@ -954,6 +985,7 @@ impl SettingsState {
                     y,
                     cw_in,
                     tr.row_open_folder,
+                    "",
                     tr.btn_open,
                     SettingAction::OpenFolder,
                 );
@@ -962,6 +994,7 @@ impl SettingsState {
                     y,
                     cw_in,
                     tr.row_reset_all,
+                    "",
                     tr.btn_reset,
                     SettingAction::ResetAll,
                 );
@@ -991,13 +1024,34 @@ impl SettingsState {
 
     fn measure_tab_height(&self, s: f32) -> f32 {
         match self.tab {
-            Tab::General => 26.0 * s + 3.0 * 56.0 * s + 10.0 * s + 26.0 * s + 3.0 * 66.0 * s,
+            Tab::General => {
+                let ready = if crate::tray::capture_keys(&self.settings).is_none() {
+                    0.0
+                } else if self.prtsc_lost {
+                    2.0 * 66.0 * s + 10.0 * s
+                } else {
+                    66.0 * s + 10.0 * s
+                };
+                ready + 26.0 * s + 3.0 * 56.0 * s + 10.0 * s + 26.0 * s + 3.0 * 66.0 * s
+            }
             Tab::Annotations => 98.0 * s + 10.0 * s + 26.0 * s + 7.0 * 56.0 * s,
             Tab::Appearance => {
                 26.0 * s + 56.0 * s + 66.0 * s + 10.0 * s + 26.0 * s + 66.0 * s + 2.0 * 56.0 * s
             }
             Tab::Shortcuts => {
-                26.0 * s + 56.0 * s + 2.0 * 66.0 * s + 10.0 * s + 26.0 * s + 3.0 * 56.0 * s
+                let lost = if self.prtsc_lost { 66.0 * s } else { 0.0 };
+                let busy = if crate::tray::prtsc_busy() {
+                    10.0 * s
+                } else {
+                    0.0
+                };
+                lost + busy
+                    + 26.0 * s
+                    + 56.0 * s
+                    + 2.0 * 66.0 * s
+                    + 10.0 * s
+                    + 26.0 * s
+                    + 3.0 * 56.0 * s
             }
             Tab::About => 98.0 * s + 14.0 * s + 2.0 * 56.0 * s,
         }
@@ -1328,11 +1382,41 @@ impl SettingsState {
         on: bool,
         action: SettingAction,
     ) -> f32 {
+        self.draw_row_toggle_warn(x, y, w, title, sub, false, on, action)
+    }
+
+    /// Windows takes PrtSc: say so, and lead to the switch that gives it back.
+    fn draw_prtsc_lost_row(&mut self, x: f32, y: f32, w: f32, tr: &Strings) -> f32 {
+        let (label, action) = (tr.btn_open, SettingAction::OpenPrtScSetting);
+        self.draw_row_button_warn(
+            x,
+            y,
+            w,
+            tr.row_prtsc_taken,
+            tr.sub_prtsc_taken,
+            true,
+            label,
+            action,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row_toggle_warn(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        title: &str,
+        sub: &str,
+        warn: bool,
+        on: bool,
+        action: SettingAction,
+    ) -> f32 {
         let s = self.scale;
         let pad = 16.0 * s;
         let sw_w = 44.0 * s;
         let sw_h = 24.0 * s;
-        let card_h = self.draw_row_shell(x, y, w, title, sub, sw_w);
+        let card_h = self.draw_row_shell_sub_color(x, y, w, title, sub, sw_w, warn);
         self.zones.push(HitZone {
             x,
             y,
@@ -1348,12 +1432,29 @@ impl SettingsState {
         y + card_h + 6.0 * s
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_row_button(
         &mut self,
         x: f32,
         y: f32,
         w: f32,
         title: &str,
+        sub: &str,
+        label: &str,
+        action: SettingAction,
+    ) -> f32 {
+        self.draw_row_button_warn(x, y, w, title, sub, false, label, action)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row_button_warn(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        title: &str,
+        sub: &str,
+        warn: bool,
         label: &str,
         action: SettingAction,
     ) -> f32 {
@@ -1361,7 +1462,7 @@ impl SettingsState {
         let pad = 16.0 * s;
         let bw = 96.0 * s;
         let bh = 32.0 * s;
-        let card_h = self.draw_row_shell(x, y, w, title, "", bw);
+        let card_h = self.draw_row_shell_sub_color(x, y, w, title, sub, bw, warn);
         let bx = x + w - pad - bw;
         let by = y + (card_h - bh) * 0.5;
         let idx = self.zones.len();
@@ -2007,10 +2108,17 @@ unsafe extern "system" fn settings_wndproc(
                 st.settings = AppSettings::load();
                 // Start with Windows may have been changed in Windows Settings.
                 st.autostart_on = is_autostart_enabled();
+                // So may the PrtSc setting; the tray tip names the keys that work.
+                let lost = st.settings.use_prtsc && crate::tray::prtsc_goes_to_windows();
+                if lost != st.prtsc_lost {
+                    st.prtsc_lost = lost;
+                    crate::tray::notify_tray_settings_changed();
+                }
                 st.request_repaint(hwnd);
                 0
             }
             WM_APP_HOTKEY_STATUS => {
+                st.prtsc_lost = st.settings.use_prtsc && crate::tray::prtsc_goes_to_windows();
                 st.request_repaint(hwnd);
                 0
             }
@@ -2216,9 +2324,21 @@ unsafe extern "system" fn settings_wndproc(
                             let on = !st.settings.annotation_shadow;
                             st.change(|s| s.annotation_shadow = on);
                         }
+                        SettingAction::CaptureNow => {
+                            // Out of the picture first.
+                            DestroyWindow(hwnd);
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            crate::tray::request_capture();
+                            return 0;
+                        }
+                        SettingAction::OpenPrtScSetting => {
+                            open_windows_settings("ms-settings:easeofaccess-keyboard");
+                            return 0;
+                        }
                         SettingAction::ToggleUsePrtSc => {
                             let on = !st.settings.use_prtsc;
                             st.change(|s| s.use_prtsc = on);
+                            st.prtsc_lost = on && crate::tray::prtsc_goes_to_windows();
                         }
                         SettingAction::SetFrame(opt) => match opt {
                             Some(p) => st.change(|s| {

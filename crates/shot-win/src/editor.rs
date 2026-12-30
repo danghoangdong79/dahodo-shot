@@ -6,12 +6,14 @@
 //! - Smooth Settings Drawer with segmented pill controls & toggle switches persisted to settings.ini
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use shot_core::{
     Annotation, AppSettings, ArrowStyle, BackdropCache, CloudArcSize, CloudMode, CloudShape,
     Document, Edge, HandleKind, HandleSpace, ImageBuf, PointF, RectI, Rgba, SensitiveKind,
     ShapeStyle, TextNoteStyle, ToolKind, default_arrow_ctrl, note_radius, read_cloud_gesture,
-    render_final_cached, rotate_point, save_png, smooth_polyline, snap_angle_45, snap_square,
+    render_final_cached, render_redacted, rotate_point, save_png, save_png_new, smooth_polyline,
+    snap_angle_45, snap_square,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -57,12 +59,12 @@ use crate::shell_dialogs::{cleanup_old_captures, pick_custom_color, pick_save_pn
 const WM_APP_OCR_DONE: u32 = WM_APP + 10;
 const WM_APP_REDACT_DONE: u32 = WM_APP + 11;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExportKind {
-    Copy,
-    Pin,
-    Save,
-    SaveAs,
+const TIME_TO_LOOK: Duration = Duration::from_millis(400);
+
+/// Text read from a picture; the picture tells whether something was masked meanwhile.
+struct OcrDone {
+    scanned: ImageBuf,
+    res: Result<String, String>,
 }
 
 struct RedactDone {
@@ -234,7 +236,7 @@ struct EditorState {
     /// Active multi-click polygon/zigzag points (`ArrowStyle::Path` or `ShapeStyle::Triangle`)
     poly_points: Vec<PointF>,
     poly_cursor: PointF,
-    poly_just_finished_at: Option<std::time::Instant>,
+    poly_just_finished_at: Option<Instant>,
     typing: Option<TypingState>,
     backdrop_cache: Option<BackdropCache>,
     cached_final: Option<ImageBuf>,
@@ -257,7 +259,11 @@ struct EditorState {
     busy_task: Option<&'static str>,
     /// Auto-Redact is scanning; exporting now would leak what it is about to hide.
     redact_running: bool,
-    pending_export: Option<ExportKind>,
+    /// An export was asked for during the scan. It is never sent by itself: a scan can miss
+    /// something, so the user has to see the masks first.
+    export_held: bool,
+    /// When the last masks appeared. A key pressed before anyone could see them does not count.
+    masked_at: Option<Instant>,
     status_msg: Option<String>,
     pending_pin: Option<ImageBuf>,
     pending_pin_pos: Option<(i32, i32)>,
@@ -360,7 +366,8 @@ impl EditorState {
             scale: 1.0,
             busy_task: None,
             redact_running: false,
-            pending_export: None,
+            export_held: false,
+            masked_at: None,
             status_msg: None,
             pending_pin: None,
             pending_pin_pos: None,
@@ -1013,7 +1020,7 @@ impl EditorState {
             self.selected_idx = Some(self.doc.annotations.len().saturating_sub(1));
             self.status_msg = None;
             self.invalidate_doc();
-            self.poly_just_finished_at = Some(std::time::Instant::now());
+            self.poly_just_finished_at = Some(Instant::now());
         }
         self.request_repaint(hwnd);
     }
@@ -3851,26 +3858,18 @@ impl EditorState {
         );
     }
 
-    /// True when the export was queued until the running Auto-Redact scan has been applied.
-    fn wait_for_redact(&mut self, hwnd: HWND, kind: ExportKind) -> bool {
+    /// True while Auto-Redact is scanning, and for a moment after its masks appeared: nothing may
+    /// leave before the user had a chance to see them.
+    fn hold_for_redact(&mut self, hwnd: HWND) -> bool {
         if self.redact_running {
-            self.pending_export = Some(kind);
+            self.export_held = true;
             self.request_repaint(hwnd);
         }
-        self.redact_running
-    }
-
-    fn run_export(&mut self, hwnd: HWND, kind: ExportKind) {
-        match kind {
-            ExportKind::Copy => self.do_copy(hwnd),
-            ExportKind::Pin => self.do_pin(hwnd),
-            ExportKind::Save => self.do_save(hwnd),
-            ExportKind::SaveAs => self.do_save_as(hwnd),
-        }
+        self.redact_running || self.masked_at.is_some_and(|t| t.elapsed() < TIME_TO_LOOK)
     }
 
     fn do_copy(&mut self, hwnd: HWND) {
-        if self.wait_for_redact(hwnd, ExportKind::Copy) {
+        if self.hold_for_redact(hwnd) {
             return;
         }
         if !self.poly_points.is_empty() {
@@ -3878,24 +3877,27 @@ impl EditorState {
         }
         self.commit_typing(hwnd);
         let final_img = self.render_export_image();
-        match copy_image_to_clipboard(&final_img) {
-            Ok(()) => {
-                // iOS Copy & Discard by default (zero disk clutter); only save if user opted in!
-                if self.settings.auto_save_on_copy {
-                    let dir = self.settings.resolved_save_dir();
-                    let path = dir.join(format_capture_filename());
-                    let _ = save_png(&final_img, &path);
-                }
-                unsafe {
-                    DestroyWindow(hwnd);
-                }
+        let tr = self.settings.language.strings();
+        if copy_image_to_clipboard(&final_img).is_err() {
+            self.set_status(hwnd, tr.status_copy_failed);
+            return;
+        }
+        // iOS Copy & Discard by default (zero disk clutter); only save if user opted in!
+        if self.settings.auto_save_on_copy {
+            let dir = self.settings.resolved_save_dir();
+            if save_png_new(&final_img, &dir, &capture_stem()).is_err() {
+                // Closing now would lose the only copy that can still be saved elsewhere.
+                self.set_status(hwnd, tr.status_copied_only);
+                return;
             }
-            Err(e) => self.set_status(hwnd, format!("Copy error: {e}")),
+        }
+        unsafe {
+            DestroyWindow(hwnd);
         }
     }
 
     fn do_pin(&mut self, hwnd: HWND) {
-        if self.wait_for_redact(hwnd, ExportKind::Pin) {
+        if self.hold_for_redact(hwnd) {
             return;
         }
         if !self.poly_points.is_empty() {
@@ -3913,7 +3915,7 @@ impl EditorState {
     }
 
     fn do_save(&mut self, hwnd: HWND) {
-        if self.wait_for_redact(hwnd, ExportKind::Save) {
+        if self.hold_for_redact(hwnd) {
             return;
         }
         if !self.poly_points.is_empty() {
@@ -3922,12 +3924,9 @@ impl EditorState {
         self.commit_typing(hwnd);
         let final_img = self.render_export_image();
         let dir = self.settings.resolved_save_dir();
-        let fname = format_capture_filename();
-        let path = dir.join(&fname);
-        let tr = self.settings.language.strings();
-        match save_png(&final_img, &path) {
-            Ok(()) => {
-                let _ = copy_image_to_clipboard(&final_img);
+        match save_png_new(&final_img, &dir, &capture_stem()) {
+            Ok(fname) => {
+                let copied = copy_image_to_clipboard(&final_img).is_ok();
                 if self.settings.auto_clean_days > 0 {
                     let clean_dir = dir.clone();
                     let days = self.settings.auto_clean_days;
@@ -3935,14 +3934,14 @@ impl EditorState {
                         let _ = cleanup_old_captures(&clean_dir, days);
                     });
                 }
-                self.set_status(hwnd, format!("{}: {fname}", tr.status_saved));
+                self.set_saved_status(hwnd, copied, &fname);
             }
             Err(e) => self.set_status(hwnd, format!("Save failed: {e}")),
         }
     }
 
     fn do_save_as(&mut self, hwnd: HWND) {
-        if self.wait_for_redact(hwnd, ExportKind::SaveAs) {
+        if self.hold_for_redact(hwnd) {
             return;
         }
         if !self.poly_points.is_empty() {
@@ -3952,21 +3951,29 @@ impl EditorState {
         let final_img = self.render_export_image();
         let default_dir = self.settings.resolved_save_dir();
         let _ = std::fs::create_dir_all(&default_dir);
-        let default_name = format_capture_filename();
+        let default_name = capture_stem() + ".png";
         let Some(chosen) = pick_save_png_path(hwnd, &default_dir, &default_name) else {
             return;
         };
-        let tr = self.settings.language.strings();
         match save_png(&final_img, &chosen) {
             Ok(()) => {
-                let _ = copy_image_to_clipboard(&final_img);
+                let copied = copy_image_to_clipboard(&final_img).is_ok();
                 let name = chosen
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| chosen.to_string_lossy().to_string());
-                self.set_status(hwnd, format!("{}: {name}", tr.status_saved));
+                self.set_saved_status(hwnd, copied, &name);
             }
             Err(e) => self.set_status(hwnd, format!("Save failed: {e}")),
+        }
+    }
+
+    fn set_saved_status(&mut self, hwnd: HWND, copied: bool, name: &str) {
+        let tr = self.settings.language.strings();
+        if copied {
+            self.set_status(hwnd, format!("{}: {name}", tr.status_saved));
+        } else {
+            self.set_status(hwnd, tr.status_saved_only);
         }
     }
 
@@ -3978,16 +3985,39 @@ impl EditorState {
         self.status_msg = None;
         self.request_repaint(hwnd);
 
-        let img = self.doc.source.clone();
+        // What is masked must not come back as text.
+        let scanned = render_redacted(&self.doc);
         let hwnd_raw = hwnd as isize;
         std::thread::spawn(move || {
-            let res = extract_text_native(&img);
-            let boxed = Box::into_raw(Box::new(res));
+            let res = extract_text_native(&scanned);
+            let boxed = Box::into_raw(Box::new(OcrDone { scanned, res }));
             let ok = unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_OCR_DONE, 0, boxed as LPARAM) };
             if ok == 0 {
                 unsafe { drop(Box::from_raw(boxed)) };
             }
         });
+    }
+
+    fn finish_ocr(&mut self, hwnd: HWND, done: OcrDone) {
+        self.busy_task = None;
+        // Masked, cropped or resized meanwhile: this text may hold what is hidden now.
+        let now = render_redacted(&self.doc);
+        if done.scanned.width != now.width || done.scanned.data != now.data {
+            self.do_ocr_async(hwnd);
+            return;
+        }
+        let tr = self.settings.language.strings();
+        let msg = match done.res {
+            Ok(txt) if txt.is_empty() => tr.status_ocr_empty.into(),
+            Ok(txt) => match copy_text_to_clipboard(&txt) {
+                Ok(()) => tr
+                    .status_ocr_done
+                    .replace("{n}", &txt.chars().count().to_string()),
+                Err(_) => tr.status_copy_failed.into(),
+            },
+            Err(_) => tr.status_ocr_unavailable.into(),
+        };
+        self.set_status(hwnd, msg);
     }
 
     fn finish_auto_redact(&mut self, hwnd: HWND, done: RedactDone) {
@@ -3998,22 +4028,19 @@ impl EditorState {
         {
             if done.column.is_some() {
                 // The point is stale too, so the user has to click again.
-                self.pending_export = None;
+                self.export_held = false;
                 self.request_repaint(hwnd);
             } else {
                 self.do_auto_redact_async(hwnd);
             }
             return;
         }
-        // Only export when something was masked; otherwise let the user look first.
-        let export = self.pending_export.take();
+        let held = std::mem::take(&mut self.export_held);
         let tr = self.settings.language.strings();
         // Hand over the mask tool, so that the next click hides a price. Never in the middle of
-        // something else, nor when the picture is about to leave.
-        let leaving = export.is_some() && done.res.as_ref().is_ok_and(|h| !h.is_empty());
+        // something else.
         let prices = done.prices
             && done.res.is_ok()
-            && !leaving
             && !(self.drawing || self.crop_mode || self.typing.is_some());
         if prices {
             self.tool = ToolKind::Blur;
@@ -4040,16 +4067,16 @@ impl EditorState {
                     block_size: 15,
                 });
                 self.doc.push_batch(masks.collect());
+                self.masked_at = Some(Instant::now());
                 self.invalidate_doc();
                 let msg = match done.column {
+                    // Prices left weigh more than the export that did not happen.
+                    _ if held && !prices => tr.status_redact_held,
                     Some(_) => tr.status_column_done,
                     None if prices => tr.status_redact_done_price,
                     None => tr.status_redact_done,
                 };
                 self.set_status(hwnd, msg.replace("{n}", &n.to_string()));
-                if let Some(kind) = export {
-                    self.run_export(hwnd, kind);
-                }
             }
             Err(_) => self.set_status(hwnd, tr.status_redact_failed),
         }
@@ -4100,11 +4127,12 @@ impl EditorState {
     }
 }
 
-fn format_capture_filename() -> String {
+/// File name of a capture, without `.png`.
+fn capture_stem() -> String {
     let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut st) };
     format!(
-        "DahodoShot_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.png",
+        "DahodoShot_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     )
 }
@@ -4117,7 +4145,7 @@ pub fn open_inline_overlay(
     held: HeldOverlay,
 ) -> Option<(ImageBuf, (i32, i32))> {
     let profile = std::env::var_os("DAHODO_SHOT_PROFILE").is_some();
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     let origin_x = cap.origin_x;
     let origin_y = cap.origin_y;
     let w = cap.width as i32;
@@ -4453,20 +4481,8 @@ unsafe extern "system" fn editor_wndproc(
                 0
             }
             WM_APP_OCR_DONE => {
-                st.busy_task = None;
-                let tr = st.settings.language.strings();
-                let res = Box::from_raw(lparam as *mut Result<String, String>);
-                match *res {
-                    Ok(txt) if !txt.is_empty() => {
-                        let _ = copy_text_to_clipboard(&txt);
-                        let msg = tr
-                            .status_ocr_done
-                            .replace("{n}", &txt.chars().count().to_string());
-                        st.set_status(hwnd, msg);
-                    }
-                    Ok(_) => st.set_status(hwnd, tr.status_ocr_empty),
-                    Err(_) => st.set_status(hwnd, tr.status_ocr_unavailable),
-                }
+                let done = *Box::from_raw(lparam as *mut OcrDone);
+                st.finish_ocr(hwnd, done);
                 0
             }
             WM_APP_REDACT_DONE => {
@@ -5602,23 +5618,24 @@ mod tests {
     use shot_core::AspectPreset;
 
     #[test]
-    fn export_waits_for_the_running_redact_scan() {
+    fn export_never_leaves_during_or_right_after_a_redact_scan() {
         let none = std::ptr::null_mut();
         let img = ImageBuf::new_solid(400, 300, Rgba::new(20, 20, 20, 255));
         let mut st = EditorState::new(img.clone()).unwrap();
-        for (kind, call) in [
-            (ExportKind::Copy, EditorState::do_copy as fn(&mut _, _)),
-            (ExportKind::Pin, EditorState::do_pin),
-            (ExportKind::Save, EditorState::do_save),
-            (ExportKind::SaveAs, EditorState::do_save_as),
+        let tr = st.settings.language.strings();
+        for call in [
+            EditorState::do_copy as fn(&mut _, _),
+            EditorState::do_pin,
+            EditorState::do_save,
+            EditorState::do_save_as,
         ] {
             st.redact_running = true;
+            st.export_held = false;
             call(&mut st, none);
-            assert_eq!(st.pending_export, Some(kind));
-            assert!(st.pending_pin.is_none() && !st.closed);
+            assert!(st.export_held && st.pending_pin.is_none() && st.status_msg.is_none());
         }
 
-        // Nothing found: the queued export is dropped so the user can look first.
+        // Nothing found: the user looks first.
         let done = RedactDone {
             scanned: img.clone(),
             column: None,
@@ -5626,7 +5643,7 @@ mod tests {
             prices: false,
         };
         st.finish_auto_redact(none, done);
-        assert_eq!((st.pending_export, st.redact_running), (None, false));
+        assert!(!st.export_held && !st.redact_running);
 
         // A result for a region that has changed since is thrown away.
         let rect = RectI {
@@ -5644,8 +5661,47 @@ mod tests {
         };
         st.finish_auto_redact(none, done(old));
         assert!(st.doc.annotations.is_empty() && st.redact_running);
+        // Something found: masked and shown, but not sent.
+        st.export_held = true;
         st.finish_auto_redact(none, done(img));
         assert_eq!(st.doc.annotations.len(), 1);
+        assert!(!st.export_held && st.pending_pin.is_none());
+        // A key pressed at the same moment does not send it either; a later one may.
+        assert!(st.hold_for_redact(none) && !st.export_held);
+        st.masked_at = Some(Instant::now() - TIME_TO_LOOK);
+        assert!(!st.hold_for_redact(none));
+        let msg = tr.status_redact_held.replace("{n}", "1");
+        assert_eq!(st.status_msg.as_deref(), Some(msg.as_str()));
+    }
+
+    #[test]
+    fn text_read_before_a_mask_was_added_is_thrown_away() {
+        let none = std::ptr::null_mut();
+        let mut img = ImageBuf::new_solid(400, 300, Rgba::new(240, 240, 240, 255));
+        for i in (0..img.data.len()).step_by(12) {
+            img.data[i] = 0;
+        }
+        let mut st = EditorState::new(img.clone()).unwrap();
+        st.doc.push(Annotation::Blur {
+            rect: RectI {
+                x: 20,
+                y: 20,
+                w: 200,
+                h: 40,
+            },
+            angle: 0.0,
+            block_size: 15,
+        });
+        let done = |scanned| OcrDone {
+            scanned,
+            res: Ok(String::new()),
+        };
+        st.finish_ocr(none, done(img));
+        assert!(st.busy_task.is_some() && st.status_msg.is_none());
+        let now = render_redacted(&st.doc);
+        st.finish_ocr(none, done(now));
+        let tr = st.settings.language.strings();
+        assert_eq!(st.status_msg.as_deref(), Some(tr.status_ocr_empty));
     }
 
     #[test]

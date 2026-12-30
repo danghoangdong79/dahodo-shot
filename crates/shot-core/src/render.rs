@@ -2,7 +2,7 @@
 //! Handles privacy pixelation, anti-aliased vector annotations, and studio backdrop beautification.
 
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::Path as FsPath;
 
 use tiny_skia::{
@@ -1613,11 +1613,10 @@ fn draw_annotation(pm: &mut Pixmap, ann: &Annotation, doc: &Document) {
     }
 }
 
-/// Render the annotated source image (redactions + vector annotations), without outer beautify backdrop.
-pub fn render_annotated(doc: &Document, preview: Option<&Annotation>) -> ImageBuf {
+/// The source image with every mask applied and nothing drawn on it. Anything that reads the
+/// picture for the user (copy text) has to read this one, never `doc.source`.
+pub fn render_redacted(doc: &Document) -> ImageBuf {
     let mut base = doc.source.clone();
-
-    // Pass 1: Irreversible pixelation redactions
     for ann in &doc.annotations {
         if let Annotation::Blur {
             rect,
@@ -1628,6 +1627,13 @@ pub fn render_annotated(doc: &Document, preview: Option<&Annotation>) -> ImageBu
             apply_pixelate_redact_rotated(&mut base, *rect, *angle, *block_size);
         }
     }
+    base
+}
+
+/// Render the annotated source image (redactions + vector annotations), without outer beautify backdrop.
+pub fn render_annotated(doc: &Document, preview: Option<&Annotation>) -> ImageBuf {
+    // Pass 1: Irreversible pixelation redactions
+    let mut base = render_redacted(doc);
     if let Some(Annotation::Blur {
         rect,
         angle,
@@ -1900,15 +1906,47 @@ pub fn save_png(img: &ImageBuf, path: &FsPath) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let file = File::create(path).map_err(|e| e.to_string())?;
-    let w = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(w, img.width, img.height);
+    write_png(img, File::create(path).map_err(|e| e.to_string())?)
+}
+
+/// Save as `<stem>.png` in `dir`, or `<stem>_2.png` and so on: never over a file that is there.
+/// Returns the name it got.
+pub fn save_png_new(img: &ImageBuf, dir: &FsPath, stem: &str) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for n in 1..1000 {
+        let name = if n == 1 {
+            format!("{stem}.png")
+        } else {
+            format!("{stem}_{n}.png")
+        };
+        let path = dir.join(&name);
+        match File::create_new(&path) {
+            Ok(file) => {
+                if let Err(e) = write_png(img, file) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                return Ok(name);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!("{stem}.png already exists"))
+}
+
+fn write_png(img: &ImageBuf, file: File) -> Result<(), String> {
+    let mut w = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(&mut w, img.width, img.height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
     writer
         .write_image_data(&img.data)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    // Dropping the buffer would hide a full disk.
+    w.flush().map_err(|e| e.to_string())
 }
 
 pub fn load_png(path: &FsPath) -> Result<ImageBuf, String> {
@@ -2117,6 +2155,56 @@ mod tests {
         assert_eq!(doc.next_step_number(), 1);
         assert!(doc.redo());
         assert_eq!(doc.next_step_number(), 2);
+    }
+
+    #[test]
+    fn redacted_image_hides_masked_pixels_and_draws_nothing_else() {
+        let mut img = ImageBuf::new_solid(80, 40, Rgba::new(250, 250, 250, 255));
+        for x in (10..50).step_by(3) {
+            for y in 10..24 {
+                let i = (y * 80 + x) * 4;
+                img.data[i..i + 3].fill(0);
+            }
+        }
+        let other = img.clone();
+        let mut doc = Document::new(img);
+        assert_eq!(render_redacted(&doc).data, other.data);
+        let rect = RectI {
+            x: 8,
+            y: 8,
+            w: 44,
+            h: 18,
+        };
+        doc.push(Annotation::Blur {
+            rect,
+            angle: 0.0,
+            block_size: 15,
+        });
+        let out = render_redacted(&doc);
+        let px = |b: &ImageBuf, x: usize, y: usize| b.data[(y * 80 + x) * 4];
+        // Ink and paper next to each other can no longer be told apart.
+        for y in 12..22 {
+            for x in (16..46).step_by(3) {
+                assert!(px(&other, x, y).abs_diff(px(&other, x + 1, y)) > 200);
+                assert!(px(&out, x, y).abs_diff(px(&out, x + 1, y)) < 120);
+            }
+        }
+        assert_eq!(px(&out, 70, 30), 250);
+    }
+
+    #[test]
+    fn saving_twice_keeps_both_files_and_a_failure_is_reported() {
+        let dir = std::env::temp_dir().join(format!("dahodo-shot-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = ImageBuf::new_solid(4, 4, Rgba::new(1, 2, 3, 255));
+        let b = ImageBuf::new_solid(5, 5, Rgba::new(9, 9, 9, 255));
+        assert_eq!(save_png_new(&a, &dir, "shot").unwrap(), "shot.png");
+        assert_eq!(save_png_new(&b, &dir, "shot").unwrap(), "shot_2.png");
+        assert_eq!(load_png(&dir.join("shot.png")).unwrap().width, 4);
+        assert_eq!(load_png(&dir.join("shot_2.png")).unwrap().width, 5);
+        // A folder that cannot exist, because a file has its name.
+        assert!(save_png_new(&a, &dir.join("shot.png"), "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

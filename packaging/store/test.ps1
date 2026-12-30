@@ -40,19 +40,51 @@ Test-Autostart "off" "store=true autostart=false"
 $run = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue
 if ($run.DahodoShot) { throw "the package wrote a Run value" }
 
-# Open it the way the Start menu does: the tray app has to stay up.
-Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!App"
-Start-Sleep 5
-$tray = Get-Process dahodo-shot
-Write-Host "Tray app: $($tray.Path)"
-if ($tray.Path -ne $exe) { throw "not started from the package" }
-Start-Packaged "`"`"$exe`" --settings`""
-Start-Sleep 4
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-$b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-$bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
-[Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
-$bmp.Save("$Out/settings.png")
+Add-Type -Namespace Win -Name Api -MemberDefinition @"
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, IntPtr t);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+[DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);
+"@
+function Save-Screen([string] $name) {
+    $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
+    [Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+    $bmp.Save("$Out/$name.png")
+}
+function Get-Window([string] $class) { [Win.Api]::FindWindow($class, [IntPtr]::Zero) }
+function Wait-Window([string] $class, [bool] $open, [string] $what) {
+    for ($i = 0; $i -lt 50 -and ((Get-Window $class) -ne 0) -ne $open; $i++) { Start-Sleep -Milliseconds 200 }
+    if (((Get-Window $class) -ne 0) -ne $open) { Save-Screen "failed"; throw "$what (window $class)" }
+    Write-Host "OK: $what"
+}
+function Close-Settings { [void][Win.Api]::PostMessage((Get-Window $settings), 0x10, 0, 0); Wait-Window $settings $false "Settings closes" }
+$settings = "DahodoShotSmoothSettingsV71"
+$start = "shell:AppsFolder\$($pkg.PackageFamilyName)!App"
+
+# Open it the way the Start menu does: Settings shows up and the tray app stays.
+Start-Process $start
+Wait-Window $settings $true "opening the app shows Settings"
+$tray = Get-Process dahodo-shot
+if ($tray.Path -ne $exe) { throw "not started from the package" }
+Start-Sleep 2
+Save-Screen "settings"
+Close-Settings
+Start-Process $start
+Wait-Window $settings $true "opening it again shows Settings again"
+Close-Settings
+if (@(Get-Process dahodo-shot).Count -ne 1) { throw "expected one tray app" }
+Get-Process dahodo-shot | Stop-Process
+Start-Sleep 1
+
+# At sign-in it stays in the tray. PrtSc reaches it once Windows lets go of the key.
+Set-ItemProperty "HKCU:\Control Panel\Keyboard" PrintScreenKeyForSnippingEnabled 0 -Type DWord
+Start-Packaged "`"`"$exe`" --startup`""
+Wait-Window "DahodoShotTrayHost" $true "started with --startup"
+Start-Sleep 2
+if ((Get-Window $settings) -ne 0) { throw "a start at sign-in opened a window" }
+[Win.Api]::keybd_event(0x2C, 0, 0, [UIntPtr]::Zero); [Win.Api]::keybd_event(0x2C, 0, 2, [UIntPtr]::Zero)
+Wait-Window "DahodoShotOverlayClassV8" $true "PrtSc starts a capture"
 
 Get-Process dahodo-shot | Stop-Process
 Remove-AppxPackage $pkg.PackageFullName

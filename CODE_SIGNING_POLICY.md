@@ -29,6 +29,8 @@ Multi-factor authentication (MFA) is enforced on the maintainer's GitHub and Sig
 
 ## 4. Privacy Policy
 
+Full policy: [`PRIVACY.md`](PRIVACY.md).
+
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
 - Screen capture, price masking, and Auto-Redact OCR run strictly offline on the user's PC using Windows built-in OCR APIs in-process.

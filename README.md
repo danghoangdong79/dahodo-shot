@@ -19,6 +19,7 @@ One 1.5 MB file. Works offline.</p>
   <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#shortcuts">Shortcuts</a> &nbsp;·&nbsp;
   <a href="docs/ACCURACY.md">How accurate is it?</a> &nbsp;·&nbsp;
+  <a href="PRIVACY.md">Privacy</a> &nbsp;·&nbsp;
   <a href="CODE_SIGNING_POLICY.md">Code signing policy</a>
 </p>
 
@@ -119,7 +120,7 @@ Checked in December 2026 against the [Snipping Tool](https://support.microsoft.c
 
 | Key | Action |
 |---|---|
-| `PrtSc` | Capture: click a window or drag a region |
+| `PrtSc` or `Alt+Shift+S` | Capture: click a window or drag a region |
 | `Shift+X` | Auto-Redact |
 | `X`, then click a price | Mask that amount or its whole column |
 | `A` `R` `C` `H` | Arrow, shape, revision cloud, highlighter |
@@ -127,6 +128,8 @@ Checked in December 2026 against the [Snipping Tool](https://support.microsoft.c
 | `Enter` or `Ctrl+C` | Copy and close |
 | `Ctrl+S`, `Ctrl+Shift+S` | Save, save as |
 | `Ctrl+Z`, `Ctrl+Y`, `Del` | Undo, redo, delete selected |
+
+If `PrtSc` opens the snipping tool of Windows instead, use `Alt+Shift+S`, or turn off *Use the Print screen key to open screen capture* in Windows **Settings → Accessibility → Keyboard**.
 
 <details>
 <summary>More shortcuts</summary>
