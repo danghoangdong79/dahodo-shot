@@ -4,12 +4,13 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use shot_core::{
     ArrowStyle, CloudArcSize, CloudMode, Edge, ImageBuf, PointF, Rgba, ShapeStyle,
     build_cloud_scallops, build_freehand_cloud_scallops, default_arrow_ctrl, elbow_polyline,
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -29,7 +30,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFont,
+    IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -93,9 +95,21 @@ pub fn set_window_cloaked(hwnd_raw: *mut c_void, cloaked: bool) {
     }
 }
 
+/// Set once Windows accepts the live blur (Windows 11 22H2 and later). Until then every window is
+/// painted opaque: without the blur the see-through pixels show the bare desktop.
+static LIVE_BLUR: AtomicBool = AtomicBool::new(false);
+/// Set once Windows rounds the window corners itself (Windows 11).
+static ROUND_CORNERS: AtomicBool = AtomicBool::new(false);
+
+/// Try the Windows 10 look on a newer Windows: set `DAHODO_SHOT_WIN10_LOOK`.
+fn force_win10_look() -> bool {
+    std::env::var_os("DAHODO_SHOT_WIN10_LOOK").is_some()
+}
+
 /// Apply Windows 11 Smooth-grade frameless rounded Acrylic/Mica glass to an HWND.
 pub fn enable_win11_glass_backdrop(hwnd_raw: *mut c_void) {
     let hwnd = HWND(hwnd_raw);
+    let win10 = force_win10_look();
     unsafe {
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
@@ -106,13 +120,15 @@ pub fn enable_win11_glass_backdrop(hwnd_raw: *mut c_void) {
         );
 
         // DWMWCP_ROUND = 2 (native crisp Win11 rounded corners)
-        let round: u32 = 2;
-        let _ = DwmSetWindowAttribute(
+        let round: u32 = if win10 { 1 } else { 2 };
+        let rounded = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &round as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
-        );
+        )
+        .is_ok();
+        ROUND_CORNERS.store(rounded && !win10, Ordering::Relaxed);
 
         // Subtle dark obsidian glass border (lets our own 1px Smooth specular rim shine cleanly)
         let border: u32 = 0x0024_2220;
@@ -133,13 +149,16 @@ pub fn enable_win11_glass_backdrop(hwnd_raw: *mut c_void) {
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
         // DWMSBT_TRANSIENTWINDOW = 3 (True live Acrylic frosted blur behind the entire app!)
-        let acrylic: u32 = 3;
-        let _ = DwmSetWindowAttribute(
+        // Older Windows refuses the attribute, which is how we know to paint opaque.
+        let acrylic: u32 = if win10 { 1 } else { 3 };
+        let blurred = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             &acrylic as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
-        );
+        )
+        .is_ok();
+        LIVE_BLUR.store(blurred && !win10, Ordering::Relaxed);
     }
 }
 
@@ -184,6 +203,7 @@ pub fn apply_win11_pin_chrome(hwnd_raw: *mut c_void, accent: Rgba) -> bool {
 pub struct D2dRenderer {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
+    fonts: Fonts,
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     round_stroke: ID2D1StrokeStyle,
@@ -204,9 +224,78 @@ fn underlay_of(edge: Edge) -> Option<(f32, f32, D2dColor)> {
     }
 }
 
+/// The Windows 11 fonts, or what Windows 10 has in their place. The icon codes are the same in both
+/// icon fonts; an early Windows 10 may lack the newest ones, which get a close stand-in.
+#[derive(Clone, Copy)]
+struct Fonts {
+    text: &'static str,
+    icon: &'static str,
+    stand_ins: &'static [(&'static str, &'static str)],
+}
+
+const WIN11_TEXT: &str = "Segoe UI Variable Text";
+const WIN11_ICONS: &str = "Segoe Fluent Icons";
+const WIN10_TEXT: &str = "Segoe UI";
+const WIN10_ICONS: &str = "Segoe MDL2 Assets";
+/// Region clip -> crop, pen stroke -> pencil.
+const STAND_INS: &[(&str, &str)] = &[("\u{F407}", "\u{E7A8}"), ("\u{ED63}", "\u{E70F}")];
+
+/// A regular font of the family, or `None` when it is not installed.
+fn installed_font(dwrite: &IDWriteFactory, family: &str) -> Option<IDWriteFont> {
+    unsafe {
+        let mut fonts = None;
+        dwrite.GetSystemFontCollection(&mut fonts, false).ok()?;
+        let fonts = fonts?;
+        let (mut index, mut exists) = (0u32, BOOL(0));
+        fonts
+            .FindFamilyName(&HSTRING::from(family), &mut index, &mut exists)
+            .ok()?;
+        if !exists.as_bool() {
+            return None;
+        }
+        fonts
+            .GetFontFamily(index)
+            .ok()?
+            .GetFirstMatchingFont(
+                DWRITE_FONT_WEIGHT(400),
+                DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+            )
+            .ok()
+    }
+}
+
+fn pick_fonts(dwrite: &IDWriteFactory, win10: bool) -> Fonts {
+    let has = |family| !win10 && installed_font(dwrite, family).is_some();
+    let text = if has(WIN11_TEXT) {
+        WIN11_TEXT
+    } else {
+        WIN10_TEXT
+    };
+    if has(WIN11_ICONS) {
+        return Fonts {
+            text,
+            icon: WIN11_ICONS,
+            stand_ins: &[],
+        };
+    }
+    let complete = installed_font(dwrite, WIN10_ICONS).is_some_and(|f| {
+        STAND_INS
+            .iter()
+            .flat_map(|(glyph, _)| glyph.chars())
+            .all(|c| unsafe { f.HasCharacter(c as u32) }.is_ok_and(|b| b.as_bool()))
+    });
+    Fonts {
+        text,
+        icon: WIN10_ICONS,
+        stand_ins: if complete { &[] } else { STAND_INS },
+    }
+}
+
 struct SharedFactories {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
+    fonts: Fonts,
     round_stroke: ID2D1StrokeStyle,
     dashed_stroke: ID2D1StrokeStyle,
 }
@@ -222,6 +311,7 @@ fn get_or_init_factories() -> Result<SharedFactories, String> {
             return Ok(SharedFactories {
                 factory: f.factory.clone(),
                 dwrite: f.dwrite.clone(),
+                fonts: f.fonts,
                 round_stroke: f.round_stroke.clone(),
                 dashed_stroke: f.dashed_stroke.clone(),
             });
@@ -231,6 +321,7 @@ fn get_or_init_factories() -> Result<SharedFactories, String> {
                 .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
+            let fonts = pick_fonts(&dwrite, force_win10_look());
             let props = D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_ROUND,
                 endCap: D2D1_CAP_STYLE_ROUND,
@@ -257,6 +348,7 @@ fn get_or_init_factories() -> Result<SharedFactories, String> {
             let created = SharedFactories {
                 factory: factory.clone(),
                 dwrite: dwrite.clone(),
+                fonts,
                 round_stroke: round_stroke.clone(),
                 dashed_stroke: dashed_stroke.clone(),
             };
@@ -264,6 +356,7 @@ fn get_or_init_factories() -> Result<SharedFactories, String> {
             Ok(SharedFactories {
                 factory,
                 dwrite,
+                fonts,
                 round_stroke,
                 dashed_stroke,
             })
@@ -275,6 +368,11 @@ fn get_or_init_factories() -> Result<SharedFactories, String> {
 /// capture-to-editor transition does not pay cold COM initialization cost.
 pub fn warm_up() {
     let _ = get_or_init_factories();
+}
+
+/// Name of the interface font this Windows has.
+pub fn ui_font() -> &'static str {
+    get_or_init_factories().map_or(WIN10_TEXT, |f| f.fonts.text)
 }
 
 /// Let go of the shared factories while Direct2D is still loaded. Left to the end of the process
@@ -289,6 +387,7 @@ impl D2dRenderer {
         Ok(Self {
             factory: f.factory,
             dwrite: f.dwrite,
+            fonts: f.fonts,
             rt: None,
             brush: None,
             round_stroke: f.round_stroke,
@@ -475,14 +574,27 @@ impl D2dRenderer {
                 // 2. Smooth's exact smoked-obsidian dark glass gradient wash (from fursonek/smooth
                 //    Palette::new dark tint: deep cool obsidian top -> deeper velvet bottom) so the
                 //    window is rich dark smoked glass instead of Windows 11's pale gray Acrylic!
+                //    Without the live blur, the same glass as an opaque dark sheet.
+                let (top, bottom) = if LIVE_BLUR.load(Ordering::Relaxed) {
+                    (
+                        D2dColor::rgba(14, 17, 19, 0.60),
+                        D2dColor::rgba(8, 10, 12, 0.74),
+                    )
+                } else {
+                    rt.Clear(Some(&D2dColor::rgba(22, 25, 28, 1.0).raw()));
+                    (
+                        D2dColor::rgba(22, 25, 28, 1.0),
+                        D2dColor::rgba(14, 16, 19, 1.0),
+                    )
+                };
                 let stops = [
                     D2D1_GRADIENT_STOP {
                         position: 0.0,
-                        color: D2dColor::rgba(14, 17, 19, 0.60).raw(),
+                        color: top.raw(),
                     },
                     D2D1_GRADIENT_STOP {
                         position: 1.0,
-                        color: D2dColor::rgba(8, 10, 12, 0.74).raw(),
+                        color: bottom.raw(),
                     },
                 ];
                 if let Ok(sc) =
@@ -508,6 +620,11 @@ impl D2dRenderer {
                 // 3. Smooth's crisp 1px outer specular glass rim (`Palette.rim = WHITE.alpha(0.14)`)
                 if let Some(ref b) = self.brush {
                     b.SetColor(&D2dColor::rgba(255, 255, 255, 0.13).raw());
+                    let radius = if ROUND_CORNERS.load(Ordering::Relaxed) {
+                        8.0
+                    } else {
+                        0.0
+                    };
                     let rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: 0.5,
@@ -515,8 +632,8 @@ impl D2dRenderer {
                             right: (rw - 0.5).max(1.0),
                             bottom: (rh - 0.5).max(1.0),
                         },
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: radius,
+                        radiusY: radius,
                     };
                     rt.DrawRoundedRectangle(&rr, b, 1.0, Some(&self.round_stroke));
                 }
@@ -2186,9 +2303,9 @@ impl D2dRenderer {
             return Some(fmt.clone());
         }
         let family = if is_icon {
-            HSTRING::from("Segoe Fluent Icons")
+            HSTRING::from(self.fonts.icon)
         } else {
-            HSTRING::from("Segoe UI Variable Text")
+            HSTRING::from(self.fonts.text)
         };
         let locale = HSTRING::from("en-US");
         unsafe {
@@ -2255,7 +2372,7 @@ impl D2dRenderer {
         }
     }
 
-    /// Draw a crisp native Windows 11 `Segoe Fluent Icons` glyph centered in `(x, y, w, h)`.
+    /// Draw a `Segoe Fluent Icons` glyph (`Segoe MDL2 Assets` on Windows 10) centered in `(x, y, w, h)`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_fluent_icon(
         &mut self,
@@ -2273,6 +2390,12 @@ impl D2dRenderer {
         let (Some(rt), Some(b)) = (&self.rt, self.set_color(col)) else {
             return;
         };
+        let glyph = self
+            .fonts
+            .stand_ins
+            .iter()
+            .find(|(missing, _)| *missing == glyph)
+            .map_or(glyph, |(_, close)| close);
         let wide: Vec<u16> = glyph.encode_utf16().collect();
         let rect = D2D_RECT_F {
             left: x,
@@ -2301,6 +2424,40 @@ mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW, WS_POPUP,
     };
+
+    /// Every icon the app draws must exist in the font Windows 10 falls back to.
+    #[test]
+    fn windows_10_icon_font_covers_every_icon() {
+        let dwrite: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.unwrap();
+        let fonts = pick_fonts(&dwrite, true);
+        assert_eq!((fonts.text, fonts.icon), (WIN10_TEXT, WIN10_ICONS));
+        let font =
+            installed_font(&dwrite, fonts.icon).expect("Segoe MDL2 Assets is part of Windows");
+        let has = |c: char| unsafe { font.HasCharacter(c as u32) }.unwrap().as_bool();
+        let mut seen = 0;
+        for src in [
+            include_str!("editor.rs"),
+            include_str!("settings_win.rs"),
+            include_str!("tray.rs"),
+        ] {
+            for part in src.split("\"\\u{").skip(1) {
+                let code = part.split('}').next().unwrap();
+                let c = char::from_u32(u32::from_str_radix(code, 16).unwrap()).unwrap();
+                if !('\u{E000}'..='\u{F8FF}').contains(&c) {
+                    continue;
+                }
+                seen += 1;
+                let drawn = fonts
+                    .stand_ins
+                    .iter()
+                    .find(|(missing, _)| missing.starts_with(c))
+                    .map_or(c, |(_, close)| close.chars().next().unwrap());
+                assert!(has(drawn), "U+{code} is missing");
+            }
+        }
+        assert!(seen >= 15, "found only {seen} icons");
+    }
 
     #[test]
     fn d2d_create_resize_upload_and_render_never_crashes() {

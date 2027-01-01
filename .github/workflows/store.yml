@@ -22,8 +22,17 @@ permissions:
 
 jobs:
   msix:
-    name: Build & test MSIX (x64)
-    runs-on: windows-latest
+    name: Build & test MSIX (${{ matrix.os }})
+    # Server 2022 stands in for Windows 10: no live blur, no Windows 11 icon font.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: dahodo-shot-store-x64
+          - os: windows-2022
+            artifact: try-on-older-windows
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -51,10 +60,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dahodo-shot-store-x64
+          name: ${{ matrix.artifact }}
           path: |
             dist/dahodo-shot-store-x64.msix
-            dist/settings.png
+            dist/*.png
 
   tests:
     name: Tests & version check

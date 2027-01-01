@@ -74,6 +74,22 @@ Start-Process $start
 Wait-Window $settings $true "opening it again shows Settings again"
 Close-Settings
 if (@(Get-Process dahodo-shot).Count -ne 1) { throw "expected one tray app" }
+
+# Pictures of the tray menu and the editor, to look at after a change in drawing.
+function Close-Window([string] $class) { [void][Win.Api]::PostMessage((Get-Window $class), 0x10, 0, 0); Wait-Window $class $false "it closes" }
+$menu = "DahodoShotSmoothTrayMenuV1"
+[void][Win.Api]::PostMessage((Get-Window "DahodoShotTrayHost"), 0x42A, 0, 0x205)
+Wait-Window $menu $true "right-clicking the tray icon opens the menu"
+Start-Sleep 1
+Save-Screen "tray-menu"
+Close-Window $menu
+$editor = "DahodoShotSmoothGlassV62"
+$sample = Resolve-Path "$PSScriptRoot/../../docs/images/prices.png"
+Start-Packaged "`"`"$exe`" --open `"$sample`"`""
+Wait-Window $editor $true "the editor opens"
+Start-Sleep 2
+Save-Screen "editor"
+Close-Window $editor
 Get-Process dahodo-shot | Stop-Process
 Start-Sleep 1
 

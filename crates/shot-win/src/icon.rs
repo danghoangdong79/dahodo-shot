@@ -82,7 +82,7 @@ pub fn load_app_icon(desired_px: i32) -> HICON {
 }
 
 pub fn create_ui_font(px_height: i32, bold: bool) -> HFONT {
-    let face = wide("Segoe UI Variable Text");
+    let face = wide(crate::d2d::ui_font());
     unsafe {
         CreateFontW(
             -px_height.max(10),
