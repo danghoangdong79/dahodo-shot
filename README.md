@@ -6,7 +6,7 @@
 
 <p><strong>Send the quote, not the prices.</strong><br/>
 A Windows screenshot tool that hides prices, API keys, emails and phone numbers before you paste.<br/>
-One 1.6 MB file. Works offline.</p>
+Free and open source. Works offline.</p>
 
 <p>
   <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><img src="https://img.shields.io/github/v/release/danghoangdong79/dahodo-shot?style=flat-square&color=4ade80&label=Release" alt="Latest release" /></a>
@@ -15,8 +15,8 @@ One 1.6 MB file. Works offline.</p>
 </p>
 
 <p>
-  <a href="https://github.com/danghoangdong79/dahodo-shot/releases/latest"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
-  <a href="#install">Install</a> &nbsp;·&nbsp;
+  <a href="https://apps.microsoft.com/detail/9N8WVXL34Z4K"><strong>Get it from Microsoft Store</strong></a> &nbsp;·&nbsp;
+  <a href="#install">Portable exe</a> &nbsp;·&nbsp;
   <a href="#shortcuts">Shortcuts</a> &nbsp;·&nbsp;
   <a href="docs/ACCURACY.md">How accurate is it?</a> &nbsp;·&nbsp;
   <a href="PRIVACY.md">Privacy</a> &nbsp;·&nbsp;
@@ -87,15 +87,19 @@ One 1.6 MB file. Works offline.</p>
 
 ## Install
 
-Download [`dahodo-shot-windows-x64.exe`](https://github.com/danghoangdong79/dahodo-shot/releases/latest) and run it. There is no installer. To start it with Windows, turn on **Settings → General → Start with Windows**.
+**[Get it from Microsoft Store](https://apps.microsoft.com/detail/9N8WVXL34Z4K)** (recommended). Free, signed by Microsoft, and the Store keeps it up to date.
+
+**Or use the portable exe.** Download [`dahodo-shot-windows-x64.exe`](https://github.com/danghoangdong79/dahodo-shot/releases/latest) (1.6 MB) and run it. There is no installer. New versions are not installed for you.
+
+Either way, turn on **Settings → General → Start with Windows** if you want it ready after every restart. Run one of the two, not both, or they will compete for the same shortcut.
 
 > [!NOTE]
-> **Windows SmartScreen will probably warn you**, because the file is not code-signed yet. Releases are built by [GitHub Actions](.github/workflows/release.yml) from this source, with checksums in `SHA256SUMS.txt`. See our [Code signing policy](CODE_SIGNING_POLICY.md) and [third-party licenses](THIRD-PARTY-LICENSES.txt). You can also [build it yourself](#build).
+> **Windows SmartScreen will probably warn you about the portable exe**, because that file is not code-signed yet. Releases are built by [GitHub Actions](.github/workflows/release.yml) from this source, with checksums in `SHA256SUMS.txt`. See our [Code signing policy](CODE_SIGNING_POLICY.md) and [third-party licenses](THIRD-PARTY-LICENSES.txt). You can also [build it yourself](#build).
 
-**Uninstall:** Turn off **Settings → General → Start with Windows**, quit from the system tray, and delete `dahodo-shot.exe` and `%APPDATA%\DahodoShot`.
+**Uninstall:** For the Store app, right-click it in Start and choose **Uninstall**. For the portable exe, turn off **Settings → General → Start with Windows**, quit from the system tray, and delete `dahodo-shot.exe` and `%APPDATA%\DahodoShot`.
 
 <details>
-<summary>Install from PowerShell</summary>
+<summary>Get the portable exe from PowerShell</summary>
 
 ```powershell
 $dir = "$env:LOCALAPPDATA\Programs\DahodoShot"; New-Item -ItemType Directory -Force $dir | Out-Null
