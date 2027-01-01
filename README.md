@@ -17,6 +17,7 @@ Free and open source. Works offline.</p>
 <p>
   <a href="https://apps.microsoft.com/detail/9N8WVXL34Z4K"><strong>Get it from Microsoft Store</strong></a> &nbsp;·&nbsp;
   <a href="#install">Portable exe</a> &nbsp;·&nbsp;
+  <a href="https://www.dahodo.com/en/dahodo-shot/guide/">Guide</a> &nbsp;·&nbsp;
   <a href="#shortcuts">Shortcuts</a> &nbsp;·&nbsp;
   <a href="docs/ACCURACY.md">How accurate is it?</a> &nbsp;·&nbsp;
   <a href="PRIVACY.md">Privacy</a> &nbsp;·&nbsp;
@@ -123,6 +124,8 @@ Start-Process "$dir\dahodo-shot.exe"
 Checked in December 2026 against the [Snipping Tool](https://support.microsoft.com/en-us/windows/use-snipping-tool-to-capture-screenshots-00246869-1843-655f-f220-97299b865f6b), [ShareX](https://github.com/ShareX/ShareX) and [Snipaste](https://www.snipaste.com/) pages. "No" means those pages do not mention it. Corrections are welcome. If you need recording or uploads, use ShareX.
 
 ## Shortcuts
+
+The [guide](https://www.dahodo.com/en/dahodo-shot/guide/) shows these in use, with short clips ([tiếng Việt](https://www.dahodo.com/dahodo-shot/huong-dan/)).
 
 | Key | Action |
 |---|---|
