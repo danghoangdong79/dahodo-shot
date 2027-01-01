@@ -87,6 +87,8 @@ Free and open source. Works offline.</p>
 
 ## Install
 
+For 64-bit Windows 11, and Windows 10 version 1809 or later. Windows 11 22H2 and later show a glass background; older versions show a solid dark one.
+
 **[Get it from Microsoft Store](https://apps.microsoft.com/detail/9N8WVXL34Z4K)** (recommended). Free, signed by Microsoft, and the Store keeps it up to date.
 
 **Or use the portable exe.** Download [`dahodo-shot-windows-x64.exe`](https://github.com/danghoangdong79/dahodo-shot/releases/latest) (1.6 MB) and run it. There is no installer. New versions are not installed for you.
@@ -133,7 +135,7 @@ Checked in December 2026 against the [Snipping Tool](https://support.microsoft.c
 | `Ctrl+S`, `Ctrl+Shift+S` | Save, save as |
 | `Ctrl+Z`, `Ctrl+Y`, `Del` | Undo, redo, delete selected |
 
-If `PrtSc` opens the snipping tool of Windows instead, use `Alt+Shift+S`, or turn off *Use the Print screen key to open screen capture* in Windows **Settings → Accessibility → Keyboard**.
+**`PrtSc` opens the Windows Snipping Tool instead?** Recent versions of Windows 11 keep that key for themselves. Turn off the **Print screen key** option in Windows **Settings → Accessibility → Keyboard**, and `PrtSc` opens Dahodo Shot. If it does not, restart the app. `Alt+Shift+S` does not need this setting.
 
 <details>
 <summary>More shortcuts</summary>

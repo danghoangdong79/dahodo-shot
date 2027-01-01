@@ -1,6 +1,6 @@
 # Dahodo Shot — Architecture & Design Rules
 
-A fast, zero-bloat, 100% native Rust screenshot capture, annotation, privacy redaction, and studio beautifier for Windows 11.
+A fast, zero-bloat, 100% native Rust screenshot capture, annotation, privacy redaction, and studio beautifier for Windows 10 (1809 or later) and Windows 11.
 
 ## Rules
 
@@ -9,6 +9,7 @@ A fast, zero-bloat, 100% native Rust screenshot capture, annotation, privacy red
 3. **Zero CPU at idle:** Sleeps in the Win32 message loop (`GetMessageW`) while waiting in the system tray.
 4. **Core logic stays platform-free:** Document state, undo/redo, pixel redaction, vector annotation rendering, and studio backdrop compositing live in `crates/shot-core` with deterministic unit tests.
 5. **Safe to try:** `--try` runs a single capture-and-edit flow without modifying startup or hijacking `PrtSc`. In normal mode the app listens for `PrtSc` (can be turned off in Settings) and `Alt+Shift+S`.
+6. **Windows 11 extras are optional:** When Windows refuses the live blur, windows paint a solid dark background. When `Segoe UI Variable` or `Segoe Fluent Icons` is missing, `Segoe UI` and `Segoe MDL2 Assets` take over. Set `DAHODO_SHOT_WIN10_LOOK=1` to see that look on Windows 11. A new icon must exist in both icon fonts or get a stand-in; a test checks this.
 
 ## Crates
 

@@ -13,8 +13,8 @@ A clear and concise description of what happened.
 2. ...
 
 ## Environment
-- **Dahodo Shot version:** (e.g. `v0.8.2`)
-- **Windows version:** (e.g. Windows 11 24H2)
+- **Dahodo Shot version:** (e.g. `v0.8.17`, shown at the bottom left of Settings)
+- **Windows version:** (e.g. Windows 10 22H2, Windows 11 24H2)
 - **Display resolution & DPI scaling:** (e.g. `3840×2400 @ 250%`, single/multi-monitor)
 
 ## Screenshots
